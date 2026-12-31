@@ -1,0 +1,404 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `IppMessageView`,
+/// `IppGroupIter`, `IppAttrIter`, `SliceIppWriter`, and `reencode_message_into_slice`,
+/// plus `std.Tape` round-trip property tests and zero-trap fuzzing on arbitrary/mutated bytes.
+namespace ipp_print
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_walk(buf: [u8]) -> u64 fails { IppError } {
+    let view: IppMessageView = IppMessageView.parse(buf)?
+    let hdr: IppHeader = view.header()
+    let acc: u64 = hdr.version_major.to_u64()
+        + hdr.version_minor.to_u64()
+        + hdr.operation_or_status.to_u64()
+        + hdr.request_id.to_u64()
+        + view.group_count().to_u64()
+        + view.entry_count().to_u64()
+
+    let git: IppGroupIter = view.groups()
+    loop {
+        let .Some(grp) = git.next() else { break }
+        acc = acc + grp.tag.to_raw().to_u64() + grp.index.to_u64()
+        let ait: IppAttrIter = grp.attrs()
+        loop {
+            let .Some(e) = ait.next()? else { break }
+            acc = acc + e.tag.to_raw().to_u64()
+                + e.collection_depth.to_u64()
+                + e.raw_name.len()
+                + e.attr_name.len()
+            match e.value {
+                .OutOfBand { tag } => { acc = acc + tag.to_raw().to_u64() }
+                .Integer { value } => { acc = acc + i32_to_u32_bits(value).to_u64() }
+                .Boolean { value } => { acc = acc + if value { 1u64 } else { 0u64 } }
+                .Enum { value } => { acc = acc + i32_to_u32_bits(value).to_u64() }
+                .OctetString { data } => { acc = acc + data.len() }
+                .DateTime { value } => {
+                    acc = acc + value.year.to_u64() + value.month.to_u64() + value.day.to_u64()
+                        + value.tz_dir.to_u64()
+                }
+                .Resolution { value } => {
+                    acc = acc + i32_to_u32_bits(value.cross_feed).to_u64()
+                        + i32_to_u32_bits(value.feed).to_u64()
+                        + value.units.to_raw().to_u64()
+                }
+                .RangeOfInteger { value } => {
+                    acc = acc + i32_to_u32_bits(value.lower).to_u64()
+                        + i32_to_u32_bits(value.upper).to_u64()
+                }
+                .BegCollection => { acc = acc + 0x34u64 }
+                .EndCollection => { acc = acc + 0x37u64 }
+                .TextWithLanguage { language, text } => { acc = acc + language.len() + text.len() }
+                .NameWithLanguage { language, name } => { acc = acc + language.len() + name.len() }
+                .TextWithoutLanguage { text } => { acc = acc + text.len() }
+                .NameWithoutLanguage { name } => { acc = acc + name.len() }
+                .Keyword { value } => { acc = acc + value.len() }
+                .Uri { value } => { acc = acc + value.len() }
+                .UriScheme { value } => { acc = acc + value.len() }
+                .Charset { value } => { acc = acc + value.len() }
+                .NaturalLanguage { value } => { acc = acc + value.len() }
+                .MimeMediaType { value } => { acc = acc + value.len() }
+                .MemberAttrName { name } => { acc = acc + name.len() }
+            }
+        }
+    }
+
+    if view.find_attr(.PrinterAttributes, "printer-state")? is .Some(st) {
+        acc = acc + st.raw_value.len()
+    }
+
+    let pay: [u8] = view.payload()
+    let pi: u64 = 0u64
+    while pi < pay.len() {
+        acc = acc + pay[pi].to_u64()
+        pi += 1u64
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_encode_and_roundtrip(mut dst: [u8], mut dst2: [u8]) -> u64 fails { IppError } {
+    let dt: IppDateTime = IppDateTime {
+        year: 2026u16, month: 12u8, day: 31u8, hour: 10u8, minutes: 15u8,
+        seconds: 30u8, deci_seconds: 5u8, tz_dir: 0x2Bu8, tz_hours: 0u8, tz_minutes: 0u8,
+    }
+    let res: IppResolution = IppResolution { cross_feed: 600i32, feed: 600i32, units: .DotsPerInch }
+    let rng: IppRangeOfInteger = IppRangeOfInteger { lower: 1i32, upper: 999i32 }
+    let pay: [u8; 8] = [0x25u8, 0x50u8, 0x44u8, 0x46u8, 0x2Du8, 0x32u8, 0x2Eu8, 0x30u8]
+
+    let w: SliceIppWriter = SliceIppWriter.begin_response(mut dst, IppVersion.v2_0(), .SuccessfulOk, 777u32)?
+    w.begin_group(mut dst, .OperationAttributes)?
+    w.write_string(mut dst, .Charset, "attributes-charset", "utf-8")?
+    w.write_string(mut dst, .NaturalLanguage, "attributes-natural-language", "en-us")?
+    w.write_text_with_language(mut dst, "status-message", "en-us", "successful-ok")?
+    w.begin_group(mut dst, .PrinterAttributes)?
+    w.write_enum(mut dst, "printer-state", PrinterState.Idle.to_raw())?
+    w.write_boolean(mut dst, "color-supported", true)?
+    w.write_datetime(mut dst, "printer-current-time", dt)?
+    w.write_resolution(mut dst, "printer-resolution-default", res)?
+    w.write_range_of_integer(mut dst, "copies-supported", rng)?
+    w.write_string(mut dst, .Keyword, "media-supported", "na_letter_8.5x11in")?
+    w.write_string(mut dst, .Keyword, [], "iso_a4_210x297mm")?
+    w.begin_collection(mut dst, "media-col-default")?
+    w.write_member_name(mut dst, "media-size")?
+    w.begin_collection(mut dst, [])?
+    w.write_member_name(mut dst, "x-dimension")?
+    w.write_integer(mut dst, [], 21590i32)?
+    w.write_member_name(mut dst, "y-dimension")?
+    w.write_integer(mut dst, [], 27940i32)?
+    w.end_collection(mut dst)?
+    w.write_member_name(mut dst, "media-type")?
+    w.write_string(mut dst, .Keyword, [], "stationery")?
+    w.end_collection(mut dst)?
+    w.write_out_of_band(mut dst, .NoValue, "printer-alert")?
+    let n1: u64 = w.finish_with_payload(mut dst, pay)?
+
+    let view: IppMessageView = IppMessageView.parse(dst[0u64..n1])?
+    let n2: u64 = reencode_message_into_slice(view, mut dst2)?
+    assert n1 == n2
+    assert slice_eq(dst[0u64..n1], dst2[0u64..n2])
+    zero_alloc_full_walk(dst2[0u64..n2])?
+}
+
+test "budget_zero_alloc_parse_and_full_walk" {
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 404u32)
+    w.begin_operation_group("utf-8", "en-us", "")?
+    w.write_name_with_language("job-name", "en", "quarterly-report")?
+    w.begin_group(.PrinterAttributes)?
+    w.write_enum("printer-state", PrinterState.Idle.to_raw())?
+    w.write_keyword("media-supported", "na_letter_8.5x11in")?
+    w.write_keyword([], "iso_a4_210x297mm")?
+    w.write_keyword([], "iso_a3_297x420mm")?
+    w.write_resolution(
+        "printer-resolution-supported",
+        IppResolution { cross_feed: 300i32, feed: 300i32, units: .DotsPerInch },
+    )?
+    w.write_resolution(
+        [],
+        IppResolution { cross_feed: 600i32, feed: 600i32, units: .DotsPerInch },
+    )?
+    w.write_datetime(
+        "printer-current-time",
+        IppDateTime {
+            year: 2026u16, month: 12u8, day: 31u8, hour: 6u8, minutes: 0u8,
+            seconds: 0u8, deci_seconds: 0u8, tz_dir: 0x2Bu8, tz_hours: 0u8, tz_minutes: 0u8,
+        },
+    )?
+    w.begin_collection("media-col-default")?
+    w.write_member_name("media-size")?
+    w.begin_collection([])?
+    w.write_member_name("x-dimension")?
+    w.write_integer([], 21000i32)?
+    w.write_member_name("y-dimension")?
+    w.write_integer([], 29700i32)?
+    w.end_collection()?
+    w.end_collection()?
+    w.write_octet_string("opaque-id", [1u8, 2u8, 3u8, 4u8])?
+    let raw: Vec<u8> = w.finish_with_payload([0xAAu8, 0xBBu8, 0xCCu8])?
+
+    let score: u64 = zero_alloc_full_walk(raw.view_of())?
+    assert score > 0u64
+}
+
+test "budget_zero_alloc_slice_writer_and_reencode" {
+    let dst1: [u8; 1024] = [0u8; 1024]
+    let dst2: [u8; 1024] = [0u8; 1024]
+    let score: u64 = zero_alloc_encode_and_roundtrip(mut dst1, mut dst2)?
+    assert score > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_ascii_ident(mut t: std.Tape, min_len: u64, extra: u64) -> Vec<u8> {
+    let n: u64 = min_len + t.pick(extra + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u64 = t.pick(27u64)
+        let b: u8 = if c == 26u64 && i > 0u64 { 0x2Du8 } else { (0x61u64 + (c % 26u64)).to_u8() }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_reencode_check(encoded: [u8], mut scratch: [u8]) -> u64 fails { IppError } {
+    let view: IppMessageView = IppMessageView.parse(encoded)?
+    let n: u64 = reencode_message_into_slice(view, mut scratch)?
+    assert n == encoded.len()
+    assert slice_eq(encoded, scratch[0u64..n])
+    zero_alloc_full_walk(scratch[0u64..n])?
+}
+
+test "prop_ipp_roundtrip_all_types_and_collections" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let versions: [IppVersion; 5] = [
+        IppVersion.v1_0(), IppVersion.v1_1(), IppVersion.v2_0(), IppVersion.v2_1(), IppVersion.v2_2(),
+    ]
+    let groups: [DelimiterTag; 5] = [
+        .OperationAttributes, .JobAttributes, .PrinterAttributes,
+        .UnsupportedAttributes, .DocumentAttributes,
+    ]
+    let scratch: [u8; 4096] = [0u8; 4096]
+
+    for _ in 0u64..16u64 {
+        let ver: IppVersion = versions[t.pick(5u64)]
+        let op_or_status: u16 = t.pick(65536u64).to_u16()
+        let req_id: u32 = (1u64 + t.pick(100000u64)).to_u32()
+        let hdr: IppHeader = IppHeader {
+            version_major: ver.major,
+            version_minor: ver.minor,
+            operation_or_status: op_or_status,
+            request_id: req_id,
+        }
+        let w: IppWriter = IppWriter.new(hdr)
+
+        let gcount: u64 = 1u64 + t.pick(3u64)
+        let gi: u64 = 0u64
+        while gi < gcount {
+            let gtag: DelimiterTag = groups[t.pick(5u64)]
+            w.begin_group(gtag)?
+            let acount: u64 = t.pick(6u64)
+            let ai: u64 = 0u64
+            while ai < acount {
+                let aname: Vec<u8> = draw_ascii_ident(mut t, 2u64, 12u64)
+                let kind: u64 = t.pick(12u64)
+                if kind == 0u64 {
+                    let v: i32 = (t.pick(100000u64).to_i32()) - 50000i32
+                    w.write_integer(aname.view_of(), v)?
+                    if t.pick(2u64) == 1u64 {
+                        w.write_integer([], v + 1i32)?
+                    }
+                } else if kind == 1u64 {
+                    w.write_boolean(aname.view_of(), t.pick(2u64) == 1u64)?
+                } else if kind == 2u64 {
+                    w.write_enum(aname.view_of(), (3u64 + t.pick(10u64)).to_i32())?
+                } else if kind == 3u64 {
+                    let oct: Vec<u8> = draw_raw_bytes(mut t, 16u64)
+                    w.write_octet_string(aname.view_of(), oct.view_of())?
+                } else if kind == 4u64 {
+                    let dt: IppDateTime = IppDateTime {
+                        year: (2020u64 + t.pick(20u64)).to_u16(),
+                        month: (1u64 + t.pick(12u64)).to_u8(),
+                        day: (1u64 + t.pick(28u64)).to_u8(),
+                        hour: t.pick(24u64).to_u8(),
+                        minutes: t.pick(60u64).to_u8(),
+                        seconds: t.pick(60u64).to_u8(),
+                        deci_seconds: t.pick(10u64).to_u8(),
+                        tz_dir: if t.pick(2u64) == 0u64 { 0x2Bu8 } else { 0x2Du8 },
+                        tz_hours: t.pick(13u64).to_u8(),
+                        tz_minutes: (t.pick(4u64) * 15u64).to_u8(),
+                    }
+                    w.write_datetime(aname.view_of(), dt)?
+                } else if kind == 5u64 {
+                    let u: ResolutionUnits = if t.pick(2u64) == 0u64 { .DotsPerInch } else { .DotsPerCentimeter }
+                    w.write_resolution(
+                        aname.view_of(),
+                        IppResolution {
+                            cross_feed: (300u64 + t.pick(900u64)).to_i32(),
+                            feed: (300u64 + t.pick(900u64)).to_i32(),
+                            units: u,
+                        },
+                    )?
+                } else if kind == 6u64 {
+                    let lo: i32 = t.pick(100u64).to_i32()
+                    let hi: i32 = lo + t.pick(500u64).to_i32()
+                    w.write_range_of_integer(aname.view_of(), IppRangeOfInteger { lower: lo, upper: hi })?
+                } else if kind == 7u64 {
+                    let kw1: Vec<u8> = draw_ascii_ident(mut t, 2u64, 10u64)
+                    w.write_keyword(aname.view_of(), kw1.view_of())?
+                    if t.pick(2u64) == 1u64 {
+                        let kw2: Vec<u8> = draw_ascii_ident(mut t, 2u64, 10u64)
+                        w.write_keyword([], kw2.view_of())?
+                    }
+                } else if kind == 8u64 {
+                    let txt: Vec<u8> = draw_ascii_ident(mut t, 1u64, 16u64)
+                    w.write_text_with_language(aname.view_of(), "en-us", txt.view_of())?
+                } else if kind == 9u64 {
+                    let nm: Vec<u8> = draw_ascii_ident(mut t, 1u64, 12u64)
+                    w.write_name_with_language(aname.view_of(), "pt-br", nm.view_of())?
+                } else if kind == 10u64 {
+                    let oob_tags: [ValueTag; 3] = [.Unsupported, .Unknown, .NoValue]
+                    w.write_out_of_band(oob_tags[t.pick(3u64)], aname.view_of())?
+                } else {
+                    // Nested collection (depth 1 or 2)
+                    w.begin_collection(aname.view_of())?
+                    let m1: Vec<u8> = draw_ascii_ident(mut t, 2u64, 6u64)
+                    w.write_member_name(m1.view_of())?
+                    w.write_integer([], t.pick(1000u64).to_i32())?
+                    if t.pick(2u64) == 1u64 {
+                        let m2: Vec<u8> = draw_ascii_ident(mut t, 2u64, 6u64)
+                        w.write_member_name(m2.view_of())?
+                        w.begin_collection([])?
+                        let m3: Vec<u8> = draw_ascii_ident(mut t, 2u64, 6u64)
+                        w.write_member_name(m3.view_of())?
+                        let kw: Vec<u8> = draw_ascii_ident(mut t, 2u64, 6u64)
+                        w.write_keyword([], kw.view_of())?
+                        w.end_collection()?
+                    }
+                    w.end_collection()?
+                }
+                ai += 1u64
+            }
+            gi += 1u64
+        }
+
+        let pay: Vec<u8> = draw_raw_bytes(mut t, 32u64)
+        let encoded: Vec<u8> = w.finish_with_payload(pay.view_of())?
+        let score: u64 = zero_alloc_reencode_check(encoded.view_of(), mut scratch)?
+        assert score > 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fuzz_try_parse(buf: [u8]) -> u64 {
+    zero_alloc_full_walk(buf) catch {
+        IppError.Truncated { .. }
+        | IppError.MissingEndOfAttributes
+        | IppError.InvalidTag { .. }
+        | IppError.AttributeBeforeGroup { .. }
+        | IppError.InvalidValueLength { .. }
+        | IppError.InvalidBooleanValue { .. }
+        | IppError.InvalidResolutionUnits { .. }
+        | IppError.InvalidDateTime
+        | IppError.InvalidLanguageString { .. }
+        | IppError.StringTooLong { .. }
+        | IppError.InvalidUtf8 { .. }
+        | IppError.InvalidCollection { .. }
+        | IppError.CollectionDepthExceeded { .. }
+        | IppError.OrphanAdditionalValue { .. }
+        | IppError.BufferTooSmall { .. }
+        | IppError.InvalidWriterState => 0u64,
+    }
+}
+
+test "prop_fuzz_zero_trap_arbitrary_and_mutated_bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+
+    // 1. Completely arbitrary random buffers
+    for _ in 0u64..80u64 {
+        let raw: Vec<u8> = draw_raw_bytes(mut t, 96u64)
+        let _ = fuzz_try_parse(raw.view_of())
+    }
+
+    // 2. Truncated prefixes and single/multi-byte mutations of a rich valid IPP message
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 88u32)
+    w.begin_operation_group("utf-8", "en", "")?
+    w.begin_group(.PrinterAttributes)?
+    w.write_boolean("color-supported", true)?
+    w.write_resolution(
+        "printer-resolution-default",
+        IppResolution { cross_feed: 600i32, feed: 600i32, units: .DotsPerInch },
+    )?
+    w.begin_collection("media-col-default")?
+    w.write_member_name("media-size")?
+    w.begin_collection([])?
+    w.write_member_name("x-dimension")?
+    w.write_integer([], 21590i32)?
+    w.end_collection()?
+    w.end_collection()?
+    let base: Vec<u8> = w.finish_with_payload([1u8, 2u8, 3u8, 4u8])?
+    let base_len: u64 = base.len()
+
+    // Test every truncation prefix 0..base_len
+    let cut: u64 = 0u64
+    while cut < base_len {
+        let _ = fuzz_try_parse(base.view_of()[0u64..cut])
+        cut += 1u64
+    }
+
+    // Mutate random bytes of a valid message
+    for _ in 0u64..60u64 {
+        let mut_buf: Vec<u8> = Vec.with_capacity<u8>(base_len)
+        let bi: u64 = 0u64
+        while bi < base_len {
+            mut_buf.push(base[bi])
+            bi += 1u64
+        }
+        let flips: u64 = 1u64 + t.pick(4u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let idx: u64 = t.pick(base_len)
+            mut_buf[idx] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let _ = fuzz_try_parse(mut_buf.view_of())
+    }
+}

@@ -1,0 +1,863 @@
+/// Zero-allocation RFC 8010 / RFC 8011 IPP wire message parser and streaming iterators.
+///
+/// - `IppMessageView` (`@derive(Copy)`): validates the 8-byte header, every delimiter tag
+///   (`0x01..=0x0A`), every attribute name/value (`0x10..=0x4A`), multi-valued continuations
+///   (`name-length == 0`), nested `BegCollection`/`MemberAttrName`/`EndCollection` pairing up
+///   to `MAX_COLLECTION_DEPTH` (`32`), and the terminating `EndOfAttributes` (`0x03`), then
+///   exposes zero-copy group/attribute iterators and the trailing document payload slice.
+/// - `IppGroupIter` / `IppGroupView` (`@derive(Copy)`): streams attribute groups in wire order
+///   (preserving empty groups and repeated groups such as multiple `JobAttributes` in `Get-Jobs`).
+/// - `IppAttrIter` / `IppAttrView` / `IppValueView` (`@derive(Copy)`): streams typed attributes,
+///   multi-valued entries, and collection events with **0 heap allocations**.
+namespace ipp_print
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Typed Value View
+// ---------------------------------------------------------------------------
+
+/// Zero-copy typed view over a single IPP attribute value (`0x10..=0x4A`).
+@derive(Copy)
+pub enum IppValueView {
+    /// Out-of-band marker (`Unsupported`, `Default`, `Unknown`, `NoValue`, `NotSettable`,
+    /// `DeleteAttribute`, `AdminDefine`), always 0 value bytes.
+    OutOfBand { pub tag: ValueTag }
+    Integer { pub value: i32 }
+    Boolean { pub value: bool }
+    Enum { pub value: i32 }
+    OctetString { pub data: [u8] }
+    DateTime { pub value: IppDateTime }
+    Resolution { pub value: IppResolution }
+    RangeOfInteger { pub value: IppRangeOfInteger }
+    BegCollection
+    EndCollection
+    TextWithLanguage { pub language: [u8], pub text: [u8] }
+    NameWithLanguage { pub language: [u8], pub name: [u8] }
+    TextWithoutLanguage { pub text: [u8] }
+    NameWithoutLanguage { pub name: [u8] }
+    Keyword { pub value: [u8] }
+    Uri { pub value: [u8] }
+    UriScheme { pub value: [u8] }
+    Charset { pub value: [u8] }
+    NaturalLanguage { pub value: [u8] }
+    MimeMediaType { pub value: [u8] }
+    MemberAttrName { pub name: [u8] }
+}
+
+/// Return the canonical wire `ValueTag` for an `IppValueView`.
+@inline(always)
+pub fn IppValueView.tag(v: IppValueView) -> ValueTag {
+    match v {
+        .OutOfBand { tag } => tag,
+        .Integer { .. } => .Integer,
+        .Boolean { .. } => .Boolean,
+        .Enum { .. } => .Enum,
+        .OctetString { .. } => .OctetString,
+        .DateTime { .. } => .DateTime,
+        .Resolution { .. } => .Resolution,
+        .RangeOfInteger { .. } => .RangeOfInteger,
+        .BegCollection => .BegCollection,
+        .EndCollection => .EndCollection,
+        .TextWithLanguage { .. } => .TextWithLanguage,
+        .NameWithLanguage { .. } => .NameWithLanguage,
+        .TextWithoutLanguage { .. } => .TextWithoutLanguage,
+        .NameWithoutLanguage { .. } => .NameWithoutLanguage,
+        .Keyword { .. } => .Keyword,
+        .Uri { .. } => .Uri,
+        .UriScheme { .. } => .UriScheme,
+        .Charset { .. } => .Charset,
+        .NaturalLanguage { .. } => .NaturalLanguage,
+        .MimeMediaType { .. } => .MimeMediaType,
+        .MemberAttrName { .. } => .MemberAttrName,
+    }
+}
+
+/// Decode and validate raw value bytes for `tag` into a zero-copy `IppValueView`.
+@inline
+pub fn decode_value_view(tag: ValueTag, raw: [u8], offset: u64) -> IppValueView from { raw } fails { IppError } {
+    let raw_tag: u8 = tag.to_raw()
+    let len: u64 = raw.len()
+    match tag {
+        .Unsupported
+        | .Default
+        | .Unknown
+        | .NoValue
+        | .NotSettable
+        | .DeleteAttribute
+        | .AdminDefine => {
+            if len != 0u64 {
+                fail .InvalidValueLength { tag: raw_tag, expected: 0u64, actual: len }
+            }
+            .OutOfBand { tag }
+        }
+        .Integer => {
+            if len != 4u64 {
+                fail .InvalidValueLength { tag: raw_tag, expected: 4u64, actual: len }
+            }
+            .Integer { value: load_i32_be(raw, 0u64) }
+        }
+        .Boolean => {
+            if len != 1u64 {
+                fail .InvalidValueLength { tag: raw_tag, expected: 1u64, actual: len }
+            }
+            let b: u8 = raw[0u64]
+            if b > 1u8 {
+                fail .InvalidBooleanValue { raw: b }
+            }
+            .Boolean { value: b == 1u8 }
+        }
+        .Enum => {
+            if len != 4u64 {
+                fail .InvalidValueLength { tag: raw_tag, expected: 4u64, actual: len }
+            }
+            .Enum { value: load_i32_be(raw, 0u64) }
+        }
+        .OctetString => .OctetString { data: raw },
+        .DateTime => .DateTime { value: IppDateTime.from_bytes(raw)? },
+        .Resolution => .Resolution { value: IppResolution.from_bytes(raw)? },
+        .RangeOfInteger => .RangeOfInteger { value: IppRangeOfInteger.from_bytes(raw)? },
+        .BegCollection => {
+            if len != 0u64 {
+                fail .InvalidCollection { offset }
+            }
+            .BegCollection
+        }
+        .EndCollection => {
+            if len != 0u64 {
+                fail .InvalidCollection { offset }
+            }
+            .EndCollection
+        }
+        .TextWithLanguage => {
+            let ls: IppLangStringView = IppLangStringView.parse(raw, raw_tag, IPP_MAX_TEXT_LEN, offset)?
+            .TextWithLanguage { language: ls.language, text: ls.value }
+        }
+        .NameWithLanguage => {
+            let ls: IppLangStringView = IppLangStringView.parse(raw, raw_tag, IPP_MAX_NAME_LEN, offset)?
+            .NameWithLanguage { language: ls.language, name: ls.value }
+        }
+        .TextWithoutLanguage => {
+            if len > IPP_MAX_TEXT_LEN {
+                fail .StringTooLong { tag: raw_tag, len, max: IPP_MAX_TEXT_LEN }
+            }
+            if !is_valid_utf8(raw) {
+                fail .InvalidUtf8 { offset }
+            }
+            .TextWithoutLanguage { text: raw }
+        }
+        .NameWithoutLanguage => {
+            if len > IPP_MAX_NAME_LEN {
+                fail .StringTooLong { tag: raw_tag, len, max: IPP_MAX_NAME_LEN }
+            }
+            if !is_valid_utf8(raw) {
+                fail .InvalidUtf8 { offset }
+            }
+            .NameWithoutLanguage { name: raw }
+        }
+        .Keyword => {
+            if len > IPP_MAX_KEYWORD_LEN {
+                fail .StringTooLong { tag: raw_tag, len, max: IPP_MAX_KEYWORD_LEN }
+            }
+            if !is_valid_utf8(raw) {
+                fail .InvalidUtf8 { offset }
+            }
+            .Keyword { value: raw }
+        }
+        .Uri => {
+            if len > IPP_MAX_URI_LEN {
+                fail .StringTooLong { tag: raw_tag, len, max: IPP_MAX_URI_LEN }
+            }
+            if !is_valid_utf8(raw) {
+                fail .InvalidUtf8 { offset }
+            }
+            .Uri { value: raw }
+        }
+        .UriScheme => {
+            if len > IPP_MAX_URI_SCHEME_LEN {
+                fail .StringTooLong { tag: raw_tag, len, max: IPP_MAX_URI_SCHEME_LEN }
+            }
+            if !is_valid_utf8(raw) {
+                fail .InvalidUtf8 { offset }
+            }
+            .UriScheme { value: raw }
+        }
+        .Charset => {
+            if len > IPP_MAX_CHARSET_LEN {
+                fail .StringTooLong { tag: raw_tag, len, max: IPP_MAX_CHARSET_LEN }
+            }
+            if !is_valid_utf8(raw) {
+                fail .InvalidUtf8 { offset }
+            }
+            .Charset { value: raw }
+        }
+        .NaturalLanguage => {
+            if len > IPP_MAX_LANGUAGE_LEN {
+                fail .StringTooLong { tag: raw_tag, len, max: IPP_MAX_LANGUAGE_LEN }
+            }
+            if !is_valid_utf8(raw) {
+                fail .InvalidUtf8 { offset }
+            }
+            .NaturalLanguage { value: raw }
+        }
+        .MimeMediaType => {
+            if len > IPP_MAX_MIME_LEN {
+                fail .StringTooLong { tag: raw_tag, len, max: IPP_MAX_MIME_LEN }
+            }
+            if !is_valid_utf8(raw) {
+                fail .InvalidUtf8 { offset }
+            }
+            .MimeMediaType { value: raw }
+        }
+        .MemberAttrName => {
+            if len == 0u64 {
+                fail .InvalidCollection { offset }
+            }
+            if len > IPP_MAX_NAME_LEN {
+                fail .StringTooLong { tag: raw_tag, len, max: IPP_MAX_NAME_LEN }
+            }
+            if !is_valid_utf8(raw) {
+                fail .InvalidUtf8 { offset }
+            }
+            .MemberAttrName { name: raw }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Attribute & Group Views + Iterators
+// ---------------------------------------------------------------------------
+
+/// A single decoded attribute entry yielded by `IppAttrIter`.
+///
+/// For multi-valued attributes (`name-length == 0` on the wire at `collection_depth == 0`),
+/// `raw_name` is empty (`[]`), `is_additional` is `true`, and `attr_name` holds the owning
+/// attribute's name slice so callers do not need to track state manually.
+/// Inside collections (`collection_depth > 0`), `raw_name` is empty and `collection_depth`
+/// reflects the enclosing collection depth (for `BegCollection`, the depth *after* entering;
+/// for `EndCollection`, the depth *before* exiting).
+@derive(Copy)
+pub struct IppAttrView {
+    pub group: DelimiterTag
+    pub group_index: u32
+    /// Raw wire name slice (`[]` for additional multi-values and all entries inside a collection).
+    pub raw_name: [u8]
+    /// Owning top-level attribute name (persisted across multi-valued continuations and collections).
+    pub attr_name: [u8]
+    /// `true` iff `raw_name.len() == 0` at `collection_depth == 0` (additional value of multi-valued attr).
+    pub is_additional: bool
+    /// Active collection nesting level (`0` at top level, `1..=32` inside collections).
+    pub collection_depth: u16
+    /// Wire `ValueTag`.
+    pub tag: ValueTag
+    /// Decoded typed value view.
+    pub value: IppValueView
+    /// Raw wire value slice (without the 2-byte length prefix).
+    pub raw_value: [u8]
+}
+
+/// Zero-allocation streaming iterator over IPP attribute entries in either a single
+/// `IppGroupView` or across an entire validated `IppMessageView`.
+@derive(Copy)
+pub struct IppAttrIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv end: u64
+    priv current_group: DelimiterTag
+    priv group_index: u32
+    priv has_group: bool
+    priv single_group: bool
+    priv last_name_start: u64
+    priv last_name_end: u64
+    priv depth: u16
+}
+
+/// Advance the iterator and decode the next `IppAttrView` with 0 heap allocations.
+@inline
+pub fn IppAttrIter.next(mut it: IppAttrIter) -> Option<IppAttrView> from { it } fails { IppError } {
+    while it.pos < it.end {
+        let tag_off: u64 = it.pos
+        let b: u8 = it.buf[tag_off]
+        if b >= 0x01u8 && b <= 0x0Au8 {
+            if it.single_group {
+                it.pos = it.end
+                return .None
+            }
+            let dtag: DelimiterTag = match DelimiterTag.from_raw(b) {
+                .Some(d) => d,
+                .None => fail .InvalidTag { tag: b, offset: tag_off },
+            }
+            if dtag == .EndOfAttributes {
+                it.pos = it.end
+                return .None
+            }
+            it.pos = tag_off + 1u64
+            if it.has_group {
+                it.group_index += 1u32
+            } else {
+                it.has_group = true
+            }
+            it.current_group = dtag
+            it.last_name_start = 0u64
+            it.last_name_end = 0u64
+            continue
+        }
+        let vtag: ValueTag = match ValueTag.from_raw(b) {
+            .Some(vt) => vt,
+            .None => fail .InvalidTag { tag: b, offset: tag_off },
+        }
+        let p: u64 = tag_off + 1u64
+        if it.end - p < 2u64 {
+            fail .Truncated { needed: 2u64, available: it.end - p }
+        }
+        let name_len: u64 = std.bytes.load_u16_be(it.buf, p).to_u64()
+        let name_off: u64 = p + 2u64
+        if it.end - name_off < name_len {
+            fail .Truncated { needed: name_len, available: it.end - name_off }
+        }
+        let vlen_off: u64 = name_off + name_len
+        if it.end - vlen_off < 2u64 {
+            fail .Truncated { needed: 2u64, available: it.end - vlen_off }
+        }
+        let val_len: u64 = std.bytes.load_u16_be(it.buf, vlen_off).to_u64()
+        let val_off: u64 = vlen_off + 2u64
+        if it.end - val_off < val_len {
+            fail .Truncated { needed: val_len, available: it.end - val_off }
+        }
+
+        // Update iterator cursor/depth/last_name offsets before borrowing slices from `it.buf`
+        it.pos = val_off + val_len
+        let entry_depth: u16 = it.depth
+        let is_additional: bool = entry_depth == 0u16 && name_len == 0u64
+        if entry_depth == 0u16 && name_len > 0u64 {
+            it.last_name_start = name_off
+            it.last_name_end = name_off + name_len
+        }
+        let reported_depth: u16 = if vtag == .BegCollection {
+            it.depth += 1u16
+            it.depth
+        } else if vtag == .EndCollection {
+            let d: u16 = it.depth
+            if it.depth > 0u16 {
+                it.depth -= 1u16
+            }
+            d
+        } else {
+            entry_depth
+        }
+
+        let grp: DelimiterTag = it.current_group
+        let gidx: u32 = it.group_index
+        let an_start: u64 = it.last_name_start
+        let an_end: u64 = it.last_name_end
+        let raw_name: [u8] = it.buf[name_off..name_off + name_len]
+        let attr_name: [u8] = it.buf[an_start..an_end]
+        let raw_val: [u8] = it.buf[val_off..val_off + val_len]
+        let val_view: IppValueView = decode_value_view(vtag, raw_val, val_off)?
+
+        return .Some(IppAttrView {
+            group: grp,
+            group_index: gidx,
+            raw_name,
+            attr_name,
+            is_additional,
+            collection_depth: reported_depth,
+            tag: vtag,
+            value: val_view,
+            raw_value: raw_val,
+        })
+    }
+    .None
+}
+
+/// Zero-copy view over a single attribute group (`OperationAttributes`, `PrinterAttributes`,
+/// `JobAttributes`, etc.) inside a validated `IppMessageView`.
+@derive(Copy)
+pub struct IppGroupView {
+    pub tag: DelimiterTag
+    pub index: u32
+    /// Raw attribute bytes belonging to this group (excluding the leading group delimiter tag).
+    pub bytes: [u8]
+}
+
+/// Stream all attribute entries (including multi-valued continuations and collections) inside this group.
+@inline(always)
+pub fn IppGroupView.attrs(g: IppGroupView) -> IppAttrIter from { g } {
+    IppAttrIter {
+        buf: g.bytes,
+        pos: 0u64,
+        end: g.bytes.len(),
+        current_group: g.tag,
+        group_index: g.index,
+        has_group: true,
+        single_group: true,
+        last_name_start: 0u64,
+        last_name_end: 0u64,
+        depth: 0u16,
+    }
+}
+
+/// Find the first top-level attribute matching `name` inside this group (zero allocations).
+@inline
+pub fn IppGroupView.find_attr(g: IppGroupView, name: [u8]) -> Option<IppAttrView> from { g } fails { IppError } {
+    let buf: [u8] = g.bytes
+    let end: u64 = buf.len()
+    let pos: u64 = 0u64
+    let depth: u16 = 0u16
+    while pos < end {
+        let tag_off: u64 = pos
+        let b: u8 = buf[tag_off]
+        let vtag: ValueTag = match ValueTag.from_raw(b) {
+            .Some(vt) => vt,
+            .None => fail .InvalidTag { tag: b, offset: tag_off },
+        }
+        let p: u64 = tag_off + 1u64
+        if end - p < 2u64 {
+            fail .Truncated { needed: 2u64, available: end - p }
+        }
+        let name_len: u64 = std.bytes.load_u16_be(buf, p).to_u64()
+        let name_off: u64 = p + 2u64
+        if end - name_off < name_len {
+            fail .Truncated { needed: name_len, available: end - name_off }
+        }
+        let vlen_off: u64 = name_off + name_len
+        if end - vlen_off < 2u64 {
+            fail .Truncated { needed: 2u64, available: end - vlen_off }
+        }
+        let val_len: u64 = std.bytes.load_u16_be(buf, vlen_off).to_u64()
+        let val_off: u64 = vlen_off + 2u64
+        if end - val_off < val_len {
+            fail .Truncated { needed: val_len, available: end - val_off }
+        }
+        pos = val_off + val_len
+
+        if depth == 0u16 && name_len > 0u64 {
+            let raw_name: [u8] = buf[name_off..name_off + name_len]
+            if slice_eq(raw_name, name) {
+                let raw_val: [u8] = buf[val_off..val_off + val_len]
+                let val_view: IppValueView = decode_value_view(vtag, raw_val, val_off)?
+                let rep_depth: u16 = if vtag == .BegCollection { 1u16 } else { 0u16 }
+                return .Some(IppAttrView {
+                    group: g.tag,
+                    group_index: g.index,
+                    raw_name,
+                    attr_name: raw_name,
+                    is_additional: false,
+                    collection_depth: rep_depth,
+                    tag: vtag,
+                    value: val_view,
+                    raw_value: raw_val,
+                })
+            }
+        }
+
+        if vtag == .BegCollection {
+            depth += 1u16
+        } else if vtag == .EndCollection && depth > 0u16 {
+            depth -= 1u16
+        }
+    }
+    .None
+}
+
+/// Zero-allocation iterator over all attribute groups in a validated `IppMessageView`.
+@derive(Copy)
+pub struct IppGroupIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv end: u64
+    priv next_index: u32
+}
+
+/// Advance to the next `IppGroupView` in wire order (preserves empty and repeated groups).
+@inline
+pub fn IppGroupIter.next(mut it: IppGroupIter) -> Option<IppGroupView> from { it } {
+    if it.pos >= it.end {
+        return .None
+    }
+    let delim_raw: u8 = it.buf[it.pos]
+    let dtag: DelimiterTag = match DelimiterTag.from_raw(delim_raw) {
+        .Some(d) => d,
+        .None => {
+            it.pos = it.end
+            return .None
+        }
+    }
+    if dtag == .EndOfAttributes {
+        it.pos = it.end
+        return .None
+    }
+    let body_start: u64 = it.pos + 1u64
+    let scan: u64 = body_start
+    while scan < it.end {
+        let b: u8 = it.buf[scan]
+        if b >= 0x01u8 && b <= 0x0Au8 {
+            break
+        }
+        // Validated message: step past tag(1) + name_len(2) + name + val_len(2) + val
+        if it.end - scan < 5u64 {
+            scan = it.end
+            break
+        }
+        let nlen: u64 = std.bytes.load_u16_be(it.buf, scan + 1u64).to_u64()
+        let vlen_off: u64 = scan + 3u64 + nlen
+        if vlen_off + 2u64 > it.end {
+            scan = it.end
+            break
+        }
+        let vlen: u64 = std.bytes.load_u16_be(it.buf, vlen_off).to_u64()
+        let next_pos: u64 = vlen_off + 2u64 + vlen
+        if next_pos > it.end {
+            scan = it.end
+            break
+        }
+        scan = next_pos
+    }
+    let idx: u32 = it.next_index
+    it.next_index += 1u32
+    it.pos = scan
+    .Some(IppGroupView {
+        tag: dtag,
+        index: idx,
+        bytes: it.buf[body_start..scan],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Validated Message View
+// ---------------------------------------------------------------------------
+
+/// Validated zero-allocation view over a complete RFC 8010 IPP wire message
+/// (`header + attribute groups + 0x03 EndOfAttributes + trailing document payload`).
+@derive(Copy)
+pub struct IppMessageView {
+    pub header: IppHeader
+    priv data: [u8]
+    priv attrs_end: u64
+    priv group_count_val: u32
+    priv entry_count_val: u32
+}
+
+/// Parse and fully validate an RFC 8010 IPP message from `data` with **0 heap allocations**.
+///
+/// Validates:
+/// - 8-byte IPP header (`version_major`, `version_minor`, `operation_or_status`, `request_id`)
+/// - Delimiter tags (`0x01..=0x0A`) and terminating `EndOfAttributes` (`0x03`)
+/// - All value tags (`0x10..=0x4A`), fixed/bounded lengths, UTF-8, boolean/resolution/lang-string rules
+/// - Multi-valued attribute continuations (`name-length == 0` requires a preceding attribute in group)
+/// - Balanced `BegCollection` / `MemberAttrName` / `EndCollection` nesting up to `MAX_COLLECTION_DEPTH` (`32`)
+pub fn IppMessageView.parse(data: [u8]) -> IppMessageView from { data } fails { IppError } {
+    let hdr: IppHeader = IppHeader.parse(data)?
+    let n: u64 = data.len()
+    let pos: u64 = IPP_HEADER_LEN
+
+    let in_group: bool = false
+    let has_attr_in_group: bool = false
+    let group_count: u32 = 0u32
+    let entry_count: u32 = 0u32
+
+    // O(1) bitmask stack for collection nesting (MAX_COLLECTION_DEPTH = 32 fits in u64)
+    let depth: u16 = 0u16
+    let in_member_mask: u64 = 0u64
+    let member_has_val_mask: u64 = 0u64
+
+    let found_end: bool = false
+    let attrs_end: u64 = 0u64
+
+    while pos < n {
+        let tag_off: u64 = pos
+        let b: u8 = data[tag_off]
+
+        if b >= 0x01u8 && b <= 0x0Au8 {
+            if depth > 0u16 {
+                fail .InvalidCollection { offset: tag_off }
+            }
+            if b == 0x03u8 {
+                found_end = true
+                attrs_end = tag_off
+                break
+            }
+            in_group = true
+            has_attr_in_group = false
+            group_count += 1u32
+            pos = tag_off + 1u64
+            continue
+        }
+
+        let vtag: ValueTag = match ValueTag.from_raw(b) {
+            .Some(vt) => vt,
+            .None => fail .InvalidTag { tag: b, offset: tag_off },
+        }
+        if !in_group {
+            fail .AttributeBeforeGroup { tag: b, offset: tag_off }
+        }
+
+        let p: u64 = tag_off + 1u64
+        if n - p < 2u64 {
+            fail .Truncated { needed: 2u64, available: n - p }
+        }
+        let name_len: u64 = std.bytes.load_u16_be(data, p).to_u64()
+        let name_off: u64 = p + 2u64
+        if n - name_off < name_len {
+            fail .Truncated { needed: name_len, available: n - name_off }
+        }
+        if name_len > IPP_MAX_NAME_LEN {
+            fail .StringTooLong { tag: b, len: name_len, max: IPP_MAX_NAME_LEN }
+        }
+        if name_len > 0u64 && !is_valid_utf8(data[name_off..name_off + name_len]) {
+            fail .InvalidUtf8 { offset: name_off }
+        }
+
+        let vlen_off: u64 = name_off + name_len
+        if n - vlen_off < 2u64 {
+            fail .Truncated { needed: 2u64, available: n - vlen_off }
+        }
+        let val_len: u64 = std.bytes.load_u16_be(data, vlen_off).to_u64()
+        let val_off: u64 = vlen_off + 2u64
+        if n - val_off < val_len {
+            fail .Truncated { needed: val_len, available: n - val_off }
+        }
+        let raw_val: [u8] = data[val_off..val_off + val_len]
+
+        // Validate value payload syntax & bounds
+        let _ = decode_value_view(vtag, raw_val, val_off)?
+
+        // Enforce RFC 8010 collection & multi-value state machine
+        if depth == 0u16 {
+            if vtag == .EndCollection || vtag == .MemberAttrName {
+                fail .InvalidCollection { offset: tag_off }
+            }
+            if name_len == 0u64 {
+                if !has_attr_in_group {
+                    fail .OrphanAdditionalValue { offset: tag_off }
+                }
+            } else {
+                has_attr_in_group = true
+            }
+            if vtag == .BegCollection {
+                depth = 1u16
+                in_member_mask = in_member_mask & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+                member_has_val_mask = member_has_val_mask & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+            }
+        } else {
+            // Inside a collection: RFC 8010 Section 3.1.6 requires name-length == 0
+            if name_len != 0u64 {
+                fail .InvalidCollection { offset: tag_off }
+            }
+            let bit: u64 = 1u64 << (depth - 1u16).to_u64()
+            let not_bit: u64 = bit ^ 0xFFFF_FFFF_FFFF_FFFFu64
+            let has_member: bool = (in_member_mask & bit) != 0u64
+            let member_has_val: bool = (member_has_val_mask & bit) != 0u64
+
+            if vtag == .MemberAttrName {
+                if has_member && !member_has_val {
+                    fail .InvalidCollection { offset: tag_off }
+                }
+                in_member_mask = in_member_mask | bit
+                member_has_val_mask = member_has_val_mask & not_bit
+            } else if vtag == .EndCollection {
+                if has_member && !member_has_val {
+                    fail .InvalidCollection { offset: tag_off }
+                }
+                in_member_mask = in_member_mask & not_bit
+                member_has_val_mask = member_has_val_mask & not_bit
+                depth -= 1u16
+                if depth > 0u16 {
+                    let parent_bit: u64 = 1u64 << (depth - 1u16).to_u64()
+                    member_has_val_mask = member_has_val_mask | parent_bit
+                }
+            } else if vtag == .BegCollection {
+                if !has_member {
+                    fail .InvalidCollection { offset: tag_off }
+                }
+                if depth >= MAX_COLLECTION_DEPTH {
+                    fail .CollectionDepthExceeded {
+                        depth: depth + 1u16,
+                        max_depth: MAX_COLLECTION_DEPTH,
+                    }
+                }
+                depth += 1u16
+                let child_bit: u64 = 1u64 << (depth - 1u16).to_u64()
+                let not_child: u64 = child_bit ^ 0xFFFF_FFFF_FFFF_FFFFu64
+                in_member_mask = in_member_mask & not_child
+                member_has_val_mask = member_has_val_mask & not_child
+            } else {
+                if !has_member {
+                    fail .InvalidCollection { offset: tag_off }
+                }
+                member_has_val_mask = member_has_val_mask | bit
+            }
+        }
+
+        entry_count += 1u32
+        pos = val_off + val_len
+    }
+
+    if !found_end {
+        fail .MissingEndOfAttributes
+    }
+
+    IppMessageView {
+        header: hdr,
+        data,
+        attrs_end,
+        group_count_val: group_count,
+        entry_count_val: entry_count,
+    }
+}
+
+/// Return the parsed 8-byte IPP header.
+@inline(always)
+pub fn IppMessageView.header(v: IppMessageView) -> IppHeader {
+    v.header
+}
+
+/// Return the trailing document payload slice immediately following `EndOfAttributes` (`0x03`).
+@inline(always)
+pub fn IppMessageView.payload(v: IppMessageView) -> [u8] from { v } {
+    v.data[v.attrs_end + 1u64..v.data.len()]
+}
+
+/// Return the raw attribute section bytes (between the 8-byte header and `0x03 EndOfAttributes`).
+@inline(always)
+pub fn IppMessageView.attrs_bytes(v: IppMessageView) -> [u8] from { v } {
+    v.data[IPP_HEADER_LEN..v.attrs_end]
+}
+
+/// Total wire length of the full message (header + attributes + `0x03` + payload).
+@inline(always)
+pub fn IppMessageView.wire_len(v: IppMessageView) -> u64 {
+    v.data.len()
+}
+
+/// Byte offset of the `EndOfAttributes` (`0x03`) delimiter within the message buffer.
+@inline(always)
+pub fn IppMessageView.end_of_attributes_offset(v: IppMessageView) -> u64 {
+    v.attrs_end
+}
+
+/// Number of attribute groups present in the message.
+@inline(always)
+pub fn IppMessageView.group_count(v: IppMessageView) -> u32 {
+    v.group_count_val
+}
+
+/// Total number of wire attribute/collection value entries across all groups.
+@inline(always)
+pub fn IppMessageView.entry_count(v: IppMessageView) -> u32 {
+    v.entry_count_val
+}
+
+/// Stream all attribute groups in wire order with 0 heap allocations.
+@inline(always)
+pub fn IppMessageView.groups(v: IppMessageView) -> IppGroupIter from { v } {
+    IppGroupIter {
+        buf: v.data,
+        pos: IPP_HEADER_LEN,
+        end: v.attrs_end,
+        next_index: 0u32,
+    }
+}
+
+/// Stream every attribute entry across all groups in wire order with 0 heap allocations.
+@inline(always)
+pub fn IppMessageView.attrs(v: IppMessageView) -> IppAttrIter from { v } {
+    IppAttrIter {
+        buf: v.data,
+        pos: IPP_HEADER_LEN,
+        end: v.attrs_end,
+        current_group: .OperationAttributes,
+        group_index: 0u32,
+        has_group: false,
+        single_group: false,
+        last_name_start: 0u64,
+        last_name_end: 0u64,
+        depth: 0u16,
+    }
+}
+
+/// Find the first top-level attribute with `name` inside any group matching `group` (0 allocations).
+@inline
+pub fn IppMessageView.find_attr(
+    v: IppMessageView,
+    group: DelimiterTag,
+    name: [u8],
+) -> Option<IppAttrView> from { v } fails { IppError } {
+    let buf: [u8] = v.data
+    let end: u64 = v.attrs_end
+    let pos: u64 = IPP_HEADER_LEN
+    let cur_group: DelimiterTag = .OperationAttributes
+    let has_group: bool = false
+    let gidx: u32 = 0u32
+    let depth: u16 = 0u16
+    while pos < end {
+        let tag_off: u64 = pos
+        let b: u8 = buf[tag_off]
+        if b >= 0x01u8 && b <= 0x0Au8 {
+            let dtag: DelimiterTag = match DelimiterTag.from_raw(b) {
+                .Some(d) => d,
+                .None => fail .InvalidTag { tag: b, offset: tag_off },
+            }
+            if dtag == .EndOfAttributes {
+                return .None
+            }
+            if has_group {
+                gidx += 1u32
+            } else {
+                has_group = true
+            }
+            cur_group = dtag
+            depth = 0u16
+            pos = tag_off + 1u64
+            continue
+        }
+        let vtag: ValueTag = match ValueTag.from_raw(b) {
+            .Some(vt) => vt,
+            .None => fail .InvalidTag { tag: b, offset: tag_off },
+        }
+        let p: u64 = tag_off + 1u64
+        if end - p < 2u64 {
+            fail .Truncated { needed: 2u64, available: end - p }
+        }
+        let name_len: u64 = std.bytes.load_u16_be(buf, p).to_u64()
+        let name_off: u64 = p + 2u64
+        if end - name_off < name_len {
+            fail .Truncated { needed: name_len, available: end - name_off }
+        }
+        let vlen_off: u64 = name_off + name_len
+        if end - vlen_off < 2u64 {
+            fail .Truncated { needed: 2u64, available: end - vlen_off }
+        }
+        let val_len: u64 = std.bytes.load_u16_be(buf, vlen_off).to_u64()
+        let val_off: u64 = vlen_off + 2u64
+        if end - val_off < val_len {
+            fail .Truncated { needed: val_len, available: end - val_off }
+        }
+        pos = val_off + val_len
+
+        if has_group && cur_group == group && depth == 0u16 && name_len > 0u64 {
+            let raw_name: [u8] = buf[name_off..name_off + name_len]
+            if slice_eq(raw_name, name) {
+                let raw_val: [u8] = buf[val_off..val_off + val_len]
+                let val_view: IppValueView = decode_value_view(vtag, raw_val, val_off)?
+                let rep_depth: u16 = if vtag == .BegCollection { 1u16 } else { 0u16 }
+                return .Some(IppAttrView {
+                    group: cur_group,
+                    group_index: gidx,
+                    raw_name,
+                    attr_name: raw_name,
+                    is_additional: false,
+                    collection_depth: rep_depth,
+                    tag: vtag,
+                    value: val_view,
+                    raw_value: raw_val,
+                })
+            }
+        }
+
+        if vtag == .BegCollection {
+            depth += 1u16
+        } else if vtag == .EndCollection && depth > 0u16 {
+            depth -= 1u16
+        }
+    }
+    .None
+}

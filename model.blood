@@ -1,0 +1,1317 @@
+/// Core RFC 8010 / RFC 8011 Internet Printing Protocol (IPP) protocol model:
+/// - `IppVersion` (1.0 / 1.1 / 2.0 / 2.1 / 2.2) & 8-byte `IppHeader`
+/// - `Operation` (RFC 8011 / PWG + CUPS `0x4001..=0x4028` extensions)
+/// - `StatusCode` (`0x0000..=0x050F` + lossless `Unknown { raw }`)
+/// - `DelimiterTag` (`0x01..=0x0A`) & `ValueTag` (`0x10..=0x4A`)
+/// - Structured values: RFC 2579 `IppDateTime` (11B), `IppResolution` (9B),
+///   `IppRangeOfInteger` (8B), `IppLangStringView`
+/// - Standard domain enums (`PrinterState`, `JobState`, `Orientation`, `PrintQuality`,
+///   `Finishings`, `ResolutionUnits`) and RFC 8011 attribute-name constants.
+namespace ipp_print
+
+// ---------------------------------------------------------------------------
+// Wire & RFC 8010 Size / Depth Constants
+// ---------------------------------------------------------------------------
+
+/// Fixed byte length of the IPP message header (2B version + 2B op/status + 4B request-id).
+pub const IPP_HEADER_LEN: u64 = 8u64
+
+/// Fixed byte length of an RFC 2579 `dateTime` attribute value.
+pub const IPP_DATETIME_LEN: u64 = 11u64
+
+/// Fixed byte length of a `resolution` attribute value.
+pub const IPP_RESOLUTION_LEN: u64 = 9u64
+
+/// Fixed byte length of a `rangeOfInteger` attribute value.
+pub const IPP_RANGE_LEN: u64 = 8u64
+
+/// Maximum safe nesting depth for `BegCollection`..`EndCollection` (matches `ipp.rs` safety limit).
+pub const MAX_COLLECTION_DEPTH: u16 = 32u16
+
+/// RFC 8010 maximum byte lengths for IPP string syntaxes.
+pub const IPP_MAX_TEXT_LEN: u64 = 1023u64
+pub const IPP_MAX_NAME_LEN: u64 = 255u64
+pub const IPP_MAX_KEYWORD_LEN: u64 = 255u64
+pub const IPP_MAX_URI_LEN: u64 = 1023u64
+pub const IPP_MAX_URI_SCHEME_LEN: u64 = 63u64
+pub const IPP_MAX_CHARSET_LEN: u64 = 63u64
+pub const IPP_MAX_LANGUAGE_LEN: u64 = 63u64
+pub const IPP_MAX_MIME_LEN: u64 = 255u64
+pub const IPP_MAX_OCTET_STRING_LEN: u64 = 1023u64
+
+// ---------------------------------------------------------------------------
+// Standard RFC 8011 Attribute Name Constants
+// ---------------------------------------------------------------------------
+
+pub const ATTR_ATTRIBUTES_CHARSET: str = "attributes-charset"
+pub const ATTR_ATTRIBUTES_NATURAL_LANGUAGE: str = "attributes-natural-language"
+pub const ATTR_PRINTER_URI: str = "printer-uri"
+pub const ATTR_JOB_URI: str = "job-uri"
+pub const ATTR_JOB_ID: str = "job-id"
+pub const ATTR_JOB_NAME: str = "job-name"
+pub const ATTR_JOB_STATE: str = "job-state"
+pub const ATTR_JOB_STATE_REASONS: str = "job-state-reasons"
+pub const ATTR_JOB_ORIGINATING_USER_NAME: str = "job-originating-user-name"
+pub const ATTR_REQUESTING_USER_NAME: str = "requesting-user-name"
+pub const ATTR_REQUESTED_ATTRIBUTES: str = "requested-attributes"
+pub const ATTR_DOCUMENT_NAME: str = "document-name"
+pub const ATTR_DOCUMENT_FORMAT: str = "document-format"
+pub const ATTR_DOCUMENT_FORMAT_DEFAULT: str = "document-format-default"
+pub const ATTR_DOCUMENT_FORMAT_SUPPORTED: str = "document-format-supported"
+pub const ATTR_DOCUMENT_URI: str = "document-uri"
+pub const ATTR_LAST_DOCUMENT: str = "last-document"
+pub const ATTR_STATUS_MESSAGE: str = "status-message"
+pub const ATTR_DETAILED_STATUS_MESSAGE: str = "detailed-status-message"
+pub const ATTR_COPIES: str = "copies"
+pub const ATTR_COPIES_DEFAULT: str = "copies-default"
+pub const ATTR_COPIES_SUPPORTED: str = "copies-supported"
+pub const ATTR_MEDIA: str = "media"
+pub const ATTR_MEDIA_DEFAULT: str = "media-default"
+pub const ATTR_MEDIA_READY: str = "media-ready"
+pub const ATTR_MEDIA_SUPPORTED: str = "media-supported"
+pub const ATTR_MEDIA_COL: str = "media-col"
+pub const ATTR_MEDIA_COL_DEFAULT: str = "media-col-default"
+pub const ATTR_MEDIA_COL_READY: str = "media-col-ready"
+pub const ATTR_MEDIA_COL_DATABASE: str = "media-col-database"
+pub const ATTR_SIDES: str = "sides"
+pub const ATTR_SIDES_DEFAULT: str = "sides-default"
+pub const ATTR_SIDES_SUPPORTED: str = "sides-supported"
+pub const ATTR_ORIENTATION_REQUESTED: str = "orientation-requested"
+pub const ATTR_PRINT_QUALITY: str = "print-quality"
+pub const ATTR_FINISHINGS: str = "finishings"
+pub const ATTR_PAGE_RANGES: str = "page-ranges"
+pub const ATTR_PRINTER_NAME: str = "printer-name"
+pub const ATTR_PRINTER_INFO: str = "printer-info"
+pub const ATTR_PRINTER_LOCATION: str = "printer-location"
+pub const ATTR_PRINTER_MAKE_AND_MODEL: str = "printer-make-and-model"
+pub const ATTR_PRINTER_STATE: str = "printer-state"
+pub const ATTR_PRINTER_STATE_REASONS: str = "printer-state-reasons"
+pub const ATTR_PRINTER_STATE_MESSAGE: str = "printer-state-message"
+pub const ATTR_PRINTER_IS_ACCEPTING_JOBS: str = "printer-is-accepting-jobs"
+pub const ATTR_PRINTER_CURRENT_TIME: str = "printer-current-time"
+pub const ATTR_PRINTER_UP_TIME: str = "printer-up-time"
+pub const ATTR_PRINTER_RESOLUTION: str = "printer-resolution"
+pub const ATTR_PRINTER_RESOLUTION_DEFAULT: str = "printer-resolution-default"
+pub const ATTR_PRINTER_RESOLUTION_SUPPORTED: str = "printer-resolution-supported"
+pub const ATTR_OPERATIONS_SUPPORTED: str = "operations-supported"
+pub const ATTR_IPP_VERSIONS_SUPPORTED: str = "ipp-versions-supported"
+pub const ATTR_COLOR_SUPPORTED: str = "color-supported"
+pub const ATTR_COMPRESSION: str = "compression"
+pub const ATTR_COMPRESSION_SUPPORTED: str = "compression-supported"
+pub const ATTR_CHARSET_CONFIGURED: str = "charset-configured"
+pub const ATTR_CHARSET_SUPPORTED: str = "charset-supported"
+pub const ATTR_NATURAL_LANGUAGE_CONFIGURED: str = "natural-language-configured"
+pub const ATTR_GENERATED_NATURAL_LANGUAGE_SUPPORTED: str = "generated-natural-language-supported"
+pub const ATTR_WHICH_JOBS: str = "which-jobs"
+pub const ATTR_MY_JOBS: str = "my-jobs"
+pub const ATTR_LIMIT: str = "limit"
+
+// ---------------------------------------------------------------------------
+// IppVersion & IppHeader (8 bytes)
+// ---------------------------------------------------------------------------
+
+/// IPP protocol version `(major, minor)` encoded as 2 bytes on the wire.
+@derive(Copy, Eq, Show)
+pub struct IppVersion {
+    pub major: u8
+    pub minor: u8
+}
+
+@inline(always)
+pub fn IppVersion.v1_0() -> IppVersion {
+    IppVersion { major: 1u8, minor: 0u8 }
+}
+
+@inline(always)
+pub fn IppVersion.v1_1() -> IppVersion {
+    IppVersion { major: 1u8, minor: 1u8 }
+}
+
+@inline(always)
+pub fn IppVersion.v2_0() -> IppVersion {
+    IppVersion { major: 2u8, minor: 0u8 }
+}
+
+@inline(always)
+pub fn IppVersion.v2_1() -> IppVersion {
+    IppVersion { major: 2u8, minor: 1u8 }
+}
+
+@inline(always)
+pub fn IppVersion.v2_2() -> IppVersion {
+    IppVersion { major: 2u8, minor: 2u8 }
+}
+
+@inline(always)
+pub fn IppVersion.from_u16(raw: u16) -> IppVersion {
+    IppVersion {
+        major: ((raw >> 8u16) & 0xFFu16).to_u8(),
+        minor: (raw & 0xFFu16).to_u8(),
+    }
+}
+
+@inline(always)
+pub fn IppVersion.to_u16(v: IppVersion) -> u16 {
+    (v.major.to_u16() << 8u16) | v.minor.to_u16()
+}
+
+/// 8-byte IPP request or response header.
+@derive(Copy, Eq, Show)
+pub struct IppHeader {
+    pub version_major: u8
+    pub version_minor: u8
+    pub operation_or_status: u16
+    pub request_id: u32
+}
+
+/// Parse an 8-byte IPP header from `buf[0..8]`.
+@inline(always)
+pub fn IppHeader.parse(buf: [u8]) -> IppHeader fails { IppError } {
+    if buf.len() < IPP_HEADER_LEN {
+        fail .Truncated { needed: IPP_HEADER_LEN, available: buf.len() }
+    }
+    IppHeader {
+        version_major: buf[0u64],
+        version_minor: buf[1u64],
+        operation_or_status: std.bytes.load_u16_be(buf, 2u64),
+        request_id: std.bytes.load_u32_be(buf, 4u64),
+    }
+}
+
+/// Construct a request `IppHeader` from version, `Operation`, and `request_id`.
+@inline(always)
+pub fn IppHeader.new_request(version: IppVersion, operation: Operation, request_id: u32) -> IppHeader {
+    IppHeader {
+        version_major: version.major,
+        version_minor: version.minor,
+        operation_or_status: operation.to_raw(),
+        request_id,
+    }
+}
+
+/// Construct a response `IppHeader` from version, `StatusCode`, and `request_id`.
+@inline(always)
+pub fn IppHeader.new_response(version: IppVersion, status: StatusCode, request_id: u32) -> IppHeader {
+    IppHeader {
+        version_major: version.major,
+        version_minor: version.minor,
+        operation_or_status: status.to_raw(),
+        request_id,
+    }
+}
+
+/// Encode this 8-byte header into `dst` at `off`, returning `off + 8`.
+@inline(always)
+pub fn IppHeader.encode_into(h: IppHeader, mut dst: [u8], off: u64) -> u64 fails { IppError } {
+    if dst.len() < off || dst.len() - off < IPP_HEADER_LEN {
+        fail .BufferTooSmall { needed: off + IPP_HEADER_LEN, capacity: dst.len() }
+    }
+    dst[off] = h.version_major
+    dst[off + 1u64] = h.version_minor
+    store_u16_be(mut dst, off + 2u64, h.operation_or_status)
+    store_u32_be(mut dst, off + 4u64, h.request_id)
+    off + IPP_HEADER_LEN
+}
+
+@inline(always)
+pub fn IppHeader.version(h: IppHeader) -> IppVersion {
+    IppVersion { major: h.version_major, minor: h.version_minor }
+}
+
+@inline(always)
+pub fn IppHeader.operation(h: IppHeader) -> Option<Operation> {
+    Operation.from_raw(h.operation_or_status)
+}
+
+@inline(always)
+pub fn IppHeader.status_code(h: IppHeader) -> StatusCode {
+    StatusCode.from_raw(h.operation_or_status)
+}
+
+// ---------------------------------------------------------------------------
+// Operation Enum (RFC 8011 + PWG + CUPS Extensions)
+// ---------------------------------------------------------------------------
+
+/// IPP request `operation-id` (`u16`).
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    PrintJob
+    PrintUri
+    ValidateJob
+    CreateJob
+    SendDocument
+    SendUri
+    CancelJob
+    GetJobAttributes
+    GetJobs
+    GetPrinterAttributes
+    HoldJob
+    ReleaseJob
+    RestartJob
+    PausePrinter
+    ResumePrinter
+    PurgeJobs
+    SetPrinterAttributes
+    SetJobAttributes
+    GetPrinterSupportedValues
+    CreatePrinterSubscriptions
+    CreateJobSubscriptions
+    GetSubscriptionAttributes
+    GetSubscriptions
+    RenewSubscription
+    CancelSubscription
+    GetNotifications
+    EnablePrinter
+    DisablePrinter
+    PausePrinterAfterCurrentJob
+    HoldNewJobs
+    ReleaseHeldNewJobs
+    DeactivatePrinter
+    ActivatePrinter
+    RestartPrinter
+    ShutdownPrinter
+    StartupPrinter
+    ReprocessJob
+    CancelCurrentJob
+    SuspendCurrentJob
+    ResumeJob
+    PromoteJob
+    ScheduleJobAfter
+    CancelDocument
+    GetDocumentAttributes
+    GetDocuments
+    SetDocumentAttributes
+    CancelJobs
+    CancelMyJobs
+    ResubmitJob
+    CloseJob
+    IdentifyPrinter
+    ValidateDocument
+    AcknowledgeDocument
+    GetOutputDeviceAttributes
+    CupsGetDefault
+    CupsGetPrinters
+    CupsAddModifyPrinter
+    CupsDeletePrinter
+    CupsGetClasses
+    CupsAddModifyClass
+    CupsDeleteClass
+    CupsAcceptJobs
+    CupsRejectJobs
+    CupsSetDefault
+    CupsGetDevices
+    CupsGetPPDs
+    CupsMoveJob
+    CupsAuthenticateJob
+    CupsGetPPD
+    CupsGetDocument
+    CupsCreateLocalPrinter
+}
+
+pub fn Operation.from_raw(raw: u16) -> Option<Operation> {
+    match raw {
+        0x0002u16 => .Some(.PrintJob),
+        0x0003u16 => .Some(.PrintUri),
+        0x0004u16 => .Some(.ValidateJob),
+        0x0005u16 => .Some(.CreateJob),
+        0x0006u16 => .Some(.SendDocument),
+        0x0007u16 => .Some(.SendUri),
+        0x0008u16 => .Some(.CancelJob),
+        0x0009u16 => .Some(.GetJobAttributes),
+        0x000Au16 => .Some(.GetJobs),
+        0x000Bu16 => .Some(.GetPrinterAttributes),
+        0x000Cu16 => .Some(.HoldJob),
+        0x000Du16 => .Some(.ReleaseJob),
+        0x000Eu16 => .Some(.RestartJob),
+        0x0010u16 => .Some(.PausePrinter),
+        0x0011u16 => .Some(.ResumePrinter),
+        0x0012u16 => .Some(.PurgeJobs),
+        0x0013u16 => .Some(.SetPrinterAttributes),
+        0x0014u16 => .Some(.SetJobAttributes),
+        0x0015u16 => .Some(.GetPrinterSupportedValues),
+        0x0016u16 => .Some(.CreatePrinterSubscriptions),
+        0x0017u16 => .Some(.CreateJobSubscriptions),
+        0x0018u16 => .Some(.GetSubscriptionAttributes),
+        0x0019u16 => .Some(.GetSubscriptions),
+        0x001Au16 => .Some(.RenewSubscription),
+        0x001Bu16 => .Some(.CancelSubscription),
+        0x001Cu16 => .Some(.GetNotifications),
+        0x0022u16 => .Some(.EnablePrinter),
+        0x0023u16 => .Some(.DisablePrinter),
+        0x0024u16 => .Some(.PausePrinterAfterCurrentJob),
+        0x0025u16 => .Some(.HoldNewJobs),
+        0x0026u16 => .Some(.ReleaseHeldNewJobs),
+        0x0027u16 => .Some(.DeactivatePrinter),
+        0x0028u16 => .Some(.ActivatePrinter),
+        0x0029u16 => .Some(.RestartPrinter),
+        0x002Au16 => .Some(.ShutdownPrinter),
+        0x002Bu16 => .Some(.StartupPrinter),
+        0x002Cu16 => .Some(.ReprocessJob),
+        0x002Du16 => .Some(.CancelCurrentJob),
+        0x002Eu16 => .Some(.SuspendCurrentJob),
+        0x002Fu16 => .Some(.ResumeJob),
+        0x0030u16 => .Some(.PromoteJob),
+        0x0031u16 => .Some(.ScheduleJobAfter),
+        0x0033u16 => .Some(.CancelDocument),
+        0x0034u16 => .Some(.GetDocumentAttributes),
+        0x0035u16 => .Some(.GetDocuments),
+        0x0037u16 => .Some(.SetDocumentAttributes),
+        0x0038u16 => .Some(.CancelJobs),
+        0x0039u16 => .Some(.CancelMyJobs),
+        0x003Au16 => .Some(.ResubmitJob),
+        0x003Bu16 => .Some(.CloseJob),
+        0x003Cu16 => .Some(.IdentifyPrinter),
+        0x003Du16 => .Some(.ValidateDocument),
+        0x003Eu16 => .Some(.AcknowledgeDocument),
+        0x0041u16 => .Some(.GetOutputDeviceAttributes),
+        0x4001u16 => .Some(.CupsGetDefault),
+        0x4002u16 => .Some(.CupsGetPrinters),
+        0x4003u16 => .Some(.CupsAddModifyPrinter),
+        0x4004u16 => .Some(.CupsDeletePrinter),
+        0x4005u16 => .Some(.CupsGetClasses),
+        0x4006u16 => .Some(.CupsAddModifyClass),
+        0x4007u16 => .Some(.CupsDeleteClass),
+        0x4008u16 => .Some(.CupsAcceptJobs),
+        0x4009u16 => .Some(.CupsRejectJobs),
+        0x400Au16 => .Some(.CupsSetDefault),
+        0x400Bu16 => .Some(.CupsGetDevices),
+        0x400Cu16 => .Some(.CupsGetPPDs),
+        0x400Du16 => .Some(.CupsMoveJob),
+        0x400Eu16 => .Some(.CupsAuthenticateJob),
+        0x400Fu16 => .Some(.CupsGetPPD),
+        0x4027u16 => .Some(.CupsGetDocument),
+        0x4028u16 => .Some(.CupsCreateLocalPrinter),
+        _ => .None,
+    }
+}
+
+pub fn Operation.to_raw(op: Operation) -> u16 {
+    match op {
+        .PrintJob => 0x0002u16,
+        .PrintUri => 0x0003u16,
+        .ValidateJob => 0x0004u16,
+        .CreateJob => 0x0005u16,
+        .SendDocument => 0x0006u16,
+        .SendUri => 0x0007u16,
+        .CancelJob => 0x0008u16,
+        .GetJobAttributes => 0x0009u16,
+        .GetJobs => 0x000Au16,
+        .GetPrinterAttributes => 0x000Bu16,
+        .HoldJob => 0x000Cu16,
+        .ReleaseJob => 0x000Du16,
+        .RestartJob => 0x000Eu16,
+        .PausePrinter => 0x0010u16,
+        .ResumePrinter => 0x0011u16,
+        .PurgeJobs => 0x0012u16,
+        .SetPrinterAttributes => 0x0013u16,
+        .SetJobAttributes => 0x0014u16,
+        .GetPrinterSupportedValues => 0x0015u16,
+        .CreatePrinterSubscriptions => 0x0016u16,
+        .CreateJobSubscriptions => 0x0017u16,
+        .GetSubscriptionAttributes => 0x0018u16,
+        .GetSubscriptions => 0x0019u16,
+        .RenewSubscription => 0x001Au16,
+        .CancelSubscription => 0x001Bu16,
+        .GetNotifications => 0x001Cu16,
+        .EnablePrinter => 0x0022u16,
+        .DisablePrinter => 0x0023u16,
+        .PausePrinterAfterCurrentJob => 0x0024u16,
+        .HoldNewJobs => 0x0025u16,
+        .ReleaseHeldNewJobs => 0x0026u16,
+        .DeactivatePrinter => 0x0027u16,
+        .ActivatePrinter => 0x0028u16,
+        .RestartPrinter => 0x0029u16,
+        .ShutdownPrinter => 0x002Au16,
+        .StartupPrinter => 0x002Bu16,
+        .ReprocessJob => 0x002Cu16,
+        .CancelCurrentJob => 0x002Du16,
+        .SuspendCurrentJob => 0x002Eu16,
+        .ResumeJob => 0x002Fu16,
+        .PromoteJob => 0x0030u16,
+        .ScheduleJobAfter => 0x0031u16,
+        .CancelDocument => 0x0033u16,
+        .GetDocumentAttributes => 0x0034u16,
+        .GetDocuments => 0x0035u16,
+        .SetDocumentAttributes => 0x0037u16,
+        .CancelJobs => 0x0038u16,
+        .CancelMyJobs => 0x0039u16,
+        .ResubmitJob => 0x003Au16,
+        .CloseJob => 0x003Bu16,
+        .IdentifyPrinter => 0x003Cu16,
+        .ValidateDocument => 0x003Du16,
+        .AcknowledgeDocument => 0x003Eu16,
+        .GetOutputDeviceAttributes => 0x0041u16,
+        .CupsGetDefault => 0x4001u16,
+        .CupsGetPrinters => 0x4002u16,
+        .CupsAddModifyPrinter => 0x4003u16,
+        .CupsDeletePrinter => 0x4004u16,
+        .CupsGetClasses => 0x4005u16,
+        .CupsAddModifyClass => 0x4006u16,
+        .CupsDeleteClass => 0x4007u16,
+        .CupsAcceptJobs => 0x4008u16,
+        .CupsRejectJobs => 0x4009u16,
+        .CupsSetDefault => 0x400Au16,
+        .CupsGetDevices => 0x400Bu16,
+        .CupsGetPPDs => 0x400Cu16,
+        .CupsMoveJob => 0x400Du16,
+        .CupsAuthenticateJob => 0x400Eu16,
+        .CupsGetPPD => 0x400Fu16,
+        .CupsGetDocument => 0x4027u16,
+        .CupsCreateLocalPrinter => 0x4028u16,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StatusCode Enum (RFC 8011 / IANA 0x0000..=0x050F + Unknown)
+// ---------------------------------------------------------------------------
+
+/// IPP response `status-code` (`u16`).
+@derive(Copy, Eq, Show)
+pub enum StatusCode {
+    SuccessfulOk
+    SuccessfulOkIgnoredOrSubstitutedAttributes
+    SuccessfulOkConflictingAttributes
+    SuccessfulOkIgnoredSubscriptions
+    SuccessfulOkIgnoredNotifications
+    SuccessfulOkTooManyEvents
+    SuccessfulOkButCancelSubscription
+    SuccessfulOkEventsComplete
+    ClientErrorBadRequest
+    ClientErrorForbidden
+    ClientErrorNotAuthenticated
+    ClientErrorNotAuthorized
+    ClientErrorNotPossible
+    ClientErrorTimeout
+    ClientErrorNotFound
+    ClientErrorGone
+    ClientErrorRequestEntityTooLong
+    ClientErrorRequestValueTooLong
+    ClientErrorDocumentFormatNotSupported
+    ClientErrorAttributesOrValuesNotSupported
+    ClientErrorUriSchemeNotSupported
+    ClientErrorCharsetNotSupported
+    ClientErrorConflictingAttributes
+    ClientErrorCompressionNotSupported
+    ClientErrorCompressionError
+    ClientErrorDocumentFormatError
+    ClientErrorDocumentAccessError
+    ClientErrorAttributesNotSettable
+    ClientErrorIgnoredAllSubscriptions
+    ClientErrorTooManySubscriptions
+    ClientErrorIgnoredAllNotifications
+    ClientErrorPrintSupportFileNotFound
+    ClientErrorDocumentPasswordError
+    ClientErrorDocumentPermissionError
+    ClientErrorDocumentSecurityError
+    ClientErrorDocumentUnprintableError
+    ClientErrorAccountInfoNeeded
+    ClientErrorAccountClosed
+    ClientErrorAccountLimitReached
+    ClientErrorAccountAuthorizationFailed
+    ClientErrorNotFetchable
+    ServerErrorInternalError
+    ServerErrorOperationNotSupported
+    ServerErrorServiceUnavailable
+    ServerErrorVersionNotSupported
+    ServerErrorDeviceError
+    ServerErrorTemporaryError
+    ServerErrorNotAcceptingJobs
+    ServerErrorBusy
+    ServerErrorJobCanceled
+    ServerErrorMultipleDocumentJobsNotSupported
+    ServerErrorPrinterIsDeactivated
+    ServerErrorTooManyJobs
+    ServerErrorTooManyDocuments
+    ServerErrorPaused
+    ServerErrorResourceNotReady
+    ServerErrorTemporaryOverload
+    Unknown { pub raw: u16 }
+}
+
+pub fn StatusCode.from_raw(raw: u16) -> StatusCode {
+    match raw {
+        0x0000u16 => .SuccessfulOk,
+        0x0001u16 => .SuccessfulOkIgnoredOrSubstitutedAttributes,
+        0x0002u16 => .SuccessfulOkConflictingAttributes,
+        0x0003u16 => .SuccessfulOkIgnoredSubscriptions,
+        0x0004u16 => .SuccessfulOkIgnoredNotifications,
+        0x0005u16 => .SuccessfulOkTooManyEvents,
+        0x0006u16 => .SuccessfulOkButCancelSubscription,
+        0x0007u16 => .SuccessfulOkEventsComplete,
+        0x0400u16 => .ClientErrorBadRequest,
+        0x0401u16 => .ClientErrorForbidden,
+        0x0402u16 => .ClientErrorNotAuthenticated,
+        0x0403u16 => .ClientErrorNotAuthorized,
+        0x0404u16 => .ClientErrorNotPossible,
+        0x0405u16 => .ClientErrorTimeout,
+        0x0406u16 => .ClientErrorNotFound,
+        0x0407u16 => .ClientErrorGone,
+        0x0408u16 => .ClientErrorRequestEntityTooLong,
+        0x0409u16 => .ClientErrorRequestValueTooLong,
+        0x040Au16 => .ClientErrorDocumentFormatNotSupported,
+        0x040Bu16 => .ClientErrorAttributesOrValuesNotSupported,
+        0x040Cu16 => .ClientErrorUriSchemeNotSupported,
+        0x040Du16 => .ClientErrorCharsetNotSupported,
+        0x040Eu16 => .ClientErrorConflictingAttributes,
+        0x040Fu16 => .ClientErrorCompressionNotSupported,
+        0x0410u16 => .ClientErrorCompressionError,
+        0x0411u16 => .ClientErrorDocumentFormatError,
+        0x0412u16 => .ClientErrorDocumentAccessError,
+        0x0413u16 => .ClientErrorAttributesNotSettable,
+        0x0414u16 => .ClientErrorIgnoredAllSubscriptions,
+        0x0415u16 => .ClientErrorTooManySubscriptions,
+        0x0416u16 => .ClientErrorIgnoredAllNotifications,
+        0x0417u16 => .ClientErrorPrintSupportFileNotFound,
+        0x0418u16 => .ClientErrorDocumentPasswordError,
+        0x0419u16 => .ClientErrorDocumentPermissionError,
+        0x041Au16 => .ClientErrorDocumentSecurityError,
+        0x041Bu16 => .ClientErrorDocumentUnprintableError,
+        0x041Cu16 => .ClientErrorAccountInfoNeeded,
+        0x041Du16 => .ClientErrorAccountClosed,
+        0x041Eu16 => .ClientErrorAccountLimitReached,
+        0x041Fu16 => .ClientErrorAccountAuthorizationFailed,
+        0x0420u16 => .ClientErrorNotFetchable,
+        0x0500u16 => .ServerErrorInternalError,
+        0x0501u16 => .ServerErrorOperationNotSupported,
+        0x0502u16 => .ServerErrorServiceUnavailable,
+        0x0503u16 => .ServerErrorVersionNotSupported,
+        0x0504u16 => .ServerErrorDeviceError,
+        0x0505u16 => .ServerErrorTemporaryError,
+        0x0506u16 => .ServerErrorNotAcceptingJobs,
+        0x0507u16 => .ServerErrorBusy,
+        0x0508u16 => .ServerErrorJobCanceled,
+        0x0509u16 => .ServerErrorMultipleDocumentJobsNotSupported,
+        0x050Au16 => .ServerErrorPrinterIsDeactivated,
+        0x050Bu16 => .ServerErrorTooManyJobs,
+        0x050Cu16 => .ServerErrorTooManyDocuments,
+        0x050Du16 => .ServerErrorPaused,
+        0x050Eu16 => .ServerErrorResourceNotReady,
+        0x050Fu16 => .ServerErrorTemporaryOverload,
+        other => .Unknown { raw: other },
+    }
+}
+
+pub fn StatusCode.to_raw(sc: StatusCode) -> u16 {
+    match sc {
+        .SuccessfulOk => 0x0000u16,
+        .SuccessfulOkIgnoredOrSubstitutedAttributes => 0x0001u16,
+        .SuccessfulOkConflictingAttributes => 0x0002u16,
+        .SuccessfulOkIgnoredSubscriptions => 0x0003u16,
+        .SuccessfulOkIgnoredNotifications => 0x0004u16,
+        .SuccessfulOkTooManyEvents => 0x0005u16,
+        .SuccessfulOkButCancelSubscription => 0x0006u16,
+        .SuccessfulOkEventsComplete => 0x0007u16,
+        .ClientErrorBadRequest => 0x0400u16,
+        .ClientErrorForbidden => 0x0401u16,
+        .ClientErrorNotAuthenticated => 0x0402u16,
+        .ClientErrorNotAuthorized => 0x0403u16,
+        .ClientErrorNotPossible => 0x0404u16,
+        .ClientErrorTimeout => 0x0405u16,
+        .ClientErrorNotFound => 0x0406u16,
+        .ClientErrorGone => 0x0407u16,
+        .ClientErrorRequestEntityTooLong => 0x0408u16,
+        .ClientErrorRequestValueTooLong => 0x0409u16,
+        .ClientErrorDocumentFormatNotSupported => 0x040Au16,
+        .ClientErrorAttributesOrValuesNotSupported => 0x040Bu16,
+        .ClientErrorUriSchemeNotSupported => 0x040Cu16,
+        .ClientErrorCharsetNotSupported => 0x040Du16,
+        .ClientErrorConflictingAttributes => 0x040Eu16,
+        .ClientErrorCompressionNotSupported => 0x040Fu16,
+        .ClientErrorCompressionError => 0x0410u16,
+        .ClientErrorDocumentFormatError => 0x0411u16,
+        .ClientErrorDocumentAccessError => 0x0412u16,
+        .ClientErrorAttributesNotSettable => 0x0413u16,
+        .ClientErrorIgnoredAllSubscriptions => 0x0414u16,
+        .ClientErrorTooManySubscriptions => 0x0415u16,
+        .ClientErrorIgnoredAllNotifications => 0x0416u16,
+        .ClientErrorPrintSupportFileNotFound => 0x0417u16,
+        .ClientErrorDocumentPasswordError => 0x0418u16,
+        .ClientErrorDocumentPermissionError => 0x0419u16,
+        .ClientErrorDocumentSecurityError => 0x041Au16,
+        .ClientErrorDocumentUnprintableError => 0x041Bu16,
+        .ClientErrorAccountInfoNeeded => 0x041Cu16,
+        .ClientErrorAccountClosed => 0x041Du16,
+        .ClientErrorAccountLimitReached => 0x041Eu16,
+        .ClientErrorAccountAuthorizationFailed => 0x041Fu16,
+        .ClientErrorNotFetchable => 0x0420u16,
+        .ServerErrorInternalError => 0x0500u16,
+        .ServerErrorOperationNotSupported => 0x0501u16,
+        .ServerErrorServiceUnavailable => 0x0502u16,
+        .ServerErrorVersionNotSupported => 0x0503u16,
+        .ServerErrorDeviceError => 0x0504u16,
+        .ServerErrorTemporaryError => 0x0505u16,
+        .ServerErrorNotAcceptingJobs => 0x0506u16,
+        .ServerErrorBusy => 0x0507u16,
+        .ServerErrorJobCanceled => 0x0508u16,
+        .ServerErrorMultipleDocumentJobsNotSupported => 0x0509u16,
+        .ServerErrorPrinterIsDeactivated => 0x050Au16,
+        .ServerErrorTooManyJobs => 0x050Bu16,
+        .ServerErrorTooManyDocuments => 0x050Cu16,
+        .ServerErrorPaused => 0x050Du16,
+        .ServerErrorResourceNotReady => 0x050Eu16,
+        .ServerErrorTemporaryOverload => 0x050Fu16,
+        .Unknown { raw } => raw,
+    }
+}
+
+@inline(always)
+pub fn StatusCode.is_success(sc: StatusCode) -> bool {
+    let raw: u16 = sc.to_raw()
+    raw <= 0x00FFu16
+}
+
+@inline(always)
+pub fn StatusCode.is_client_error(sc: StatusCode) -> bool {
+    let raw: u16 = sc.to_raw()
+    raw >= 0x0400u16 && raw <= 0x04FFu16
+}
+
+@inline(always)
+pub fn StatusCode.is_server_error(sc: StatusCode) -> bool {
+    let raw: u16 = sc.to_raw()
+    raw >= 0x0500u16 && raw <= 0x05FFu16
+}
+
+// ---------------------------------------------------------------------------
+// DelimiterTag (0x01..=0x0A) & ValueTag (0x10..=0x4A)
+// ---------------------------------------------------------------------------
+
+/// IPP attribute-group delimiter tags (`0x01..=0x0A`).
+@derive(Copy, Eq, Show)
+pub enum DelimiterTag {
+    OperationAttributes
+    JobAttributes
+    EndOfAttributes
+    PrinterAttributes
+    UnsupportedAttributes
+    SubscriptionAttributes
+    EventNotificationAttributes
+    ResourceAttributes
+    DocumentAttributes
+    SystemAttributes
+}
+
+@inline(always)
+pub fn DelimiterTag.from_raw(raw: u8) -> Option<DelimiterTag> {
+    match raw {
+        0x01u8 => .Some(.OperationAttributes),
+        0x02u8 => .Some(.JobAttributes),
+        0x03u8 => .Some(.EndOfAttributes),
+        0x04u8 => .Some(.PrinterAttributes),
+        0x05u8 => .Some(.UnsupportedAttributes),
+        0x06u8 => .Some(.SubscriptionAttributes),
+        0x07u8 => .Some(.EventNotificationAttributes),
+        0x08u8 => .Some(.ResourceAttributes),
+        0x09u8 => .Some(.DocumentAttributes),
+        0x0Au8 => .Some(.SystemAttributes),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn DelimiterTag.to_raw(tag: DelimiterTag) -> u8 {
+    match tag {
+        .OperationAttributes => 0x01u8,
+        .JobAttributes => 0x02u8,
+        .EndOfAttributes => 0x03u8,
+        .PrinterAttributes => 0x04u8,
+        .UnsupportedAttributes => 0x05u8,
+        .SubscriptionAttributes => 0x06u8,
+        .EventNotificationAttributes => 0x07u8,
+        .ResourceAttributes => 0x08u8,
+        .DocumentAttributes => 0x09u8,
+        .SystemAttributes => 0x0Au8,
+    }
+}
+
+@inline(always)
+pub fn DelimiterTag.is_group_start(tag: DelimiterTag) -> bool {
+    tag != .EndOfAttributes
+}
+
+/// Complete RFC 8010 / RFC 3380 IPP value tags (`0x10..=0x4A`).
+@derive(Copy, Eq, Show)
+pub enum ValueTag {
+    // Out-of-band (0x10..=0x17)
+    Unsupported
+    Default
+    Unknown
+    NoValue
+    NotSettable
+    DeleteAttribute
+    AdminDefine
+    // Integer (0x21..=0x23)
+    Integer
+    Boolean
+    Enum
+    // Octet-string & structured (0x30..=0x37)
+    OctetString
+    DateTime
+    Resolution
+    RangeOfInteger
+    BegCollection
+    TextWithLanguage
+    NameWithLanguage
+    EndCollection
+    // Character-string (0x41..=0x4A)
+    TextWithoutLanguage
+    NameWithoutLanguage
+    Keyword
+    Uri
+    UriScheme
+    Charset
+    NaturalLanguage
+    MimeMediaType
+    MemberAttrName
+}
+
+@inline(always)
+pub fn ValueTag.from_raw(raw: u8) -> Option<ValueTag> {
+    match raw {
+        0x10u8 => .Some(.Unsupported),
+        0x11u8 => .Some(.Default),
+        0x12u8 => .Some(.Unknown),
+        0x13u8 => .Some(.NoValue),
+        0x15u8 => .Some(.NotSettable),
+        0x16u8 => .Some(.DeleteAttribute),
+        0x17u8 => .Some(.AdminDefine),
+        0x21u8 => .Some(.Integer),
+        0x22u8 => .Some(.Boolean),
+        0x23u8 => .Some(.Enum),
+        0x30u8 => .Some(.OctetString),
+        0x31u8 => .Some(.DateTime),
+        0x32u8 => .Some(.Resolution),
+        0x33u8 => .Some(.RangeOfInteger),
+        0x34u8 => .Some(.BegCollection),
+        0x35u8 => .Some(.TextWithLanguage),
+        0x36u8 => .Some(.NameWithLanguage),
+        0x37u8 => .Some(.EndCollection),
+        0x41u8 => .Some(.TextWithoutLanguage),
+        0x42u8 => .Some(.NameWithoutLanguage),
+        0x44u8 => .Some(.Keyword),
+        0x45u8 => .Some(.Uri),
+        0x46u8 => .Some(.UriScheme),
+        0x47u8 => .Some(.Charset),
+        0x48u8 => .Some(.NaturalLanguage),
+        0x49u8 => .Some(.MimeMediaType),
+        0x4Au8 => .Some(.MemberAttrName),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn ValueTag.to_raw(tag: ValueTag) -> u8 {
+    match tag {
+        .Unsupported => 0x10u8,
+        .Default => 0x11u8,
+        .Unknown => 0x12u8,
+        .NoValue => 0x13u8,
+        .NotSettable => 0x15u8,
+        .DeleteAttribute => 0x16u8,
+        .AdminDefine => 0x17u8,
+        .Integer => 0x21u8,
+        .Boolean => 0x22u8,
+        .Enum => 0x23u8,
+        .OctetString => 0x30u8,
+        .DateTime => 0x31u8,
+        .Resolution => 0x32u8,
+        .RangeOfInteger => 0x33u8,
+        .BegCollection => 0x34u8,
+        .TextWithLanguage => 0x35u8,
+        .NameWithLanguage => 0x36u8,
+        .EndCollection => 0x37u8,
+        .TextWithoutLanguage => 0x41u8,
+        .NameWithoutLanguage => 0x42u8,
+        .Keyword => 0x44u8,
+        .Uri => 0x45u8,
+        .UriScheme => 0x46u8,
+        .Charset => 0x47u8,
+        .NaturalLanguage => 0x48u8,
+        .MimeMediaType => 0x49u8,
+        .MemberAttrName => 0x4Au8,
+    }
+}
+
+@inline(always)
+pub fn ValueTag.is_out_of_band(tag: ValueTag) -> bool {
+    match tag {
+        .Unsupported
+        | .Default
+        | .Unknown
+        | .NoValue
+        | .NotSettable
+        | .DeleteAttribute
+        | .AdminDefine => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+pub fn ValueTag.is_char_string(tag: ValueTag) -> bool {
+    match tag {
+        .TextWithoutLanguage
+        | .NameWithoutLanguage
+        | .Keyword
+        | .Uri
+        | .UriScheme
+        | .Charset
+        | .NaturalLanguage
+        | .MimeMediaType
+        | .MemberAttrName => true,
+        _ => false,
+    }
+}
+
+/// RFC 8010 maximum allowed byte length for a character-string `ValueTag`.
+@inline(always)
+pub fn ValueTag.max_char_string_len(tag: ValueTag) -> u64 {
+    match tag {
+        .TextWithoutLanguage => IPP_MAX_TEXT_LEN,
+        .NameWithoutLanguage => IPP_MAX_NAME_LEN,
+        .Keyword => IPP_MAX_KEYWORD_LEN,
+        .Uri => IPP_MAX_URI_LEN,
+        .UriScheme => IPP_MAX_URI_SCHEME_LEN,
+        .Charset => IPP_MAX_CHARSET_LEN,
+        .NaturalLanguage => IPP_MAX_LANGUAGE_LEN,
+        .MimeMediaType => IPP_MAX_MIME_LEN,
+        .MemberAttrName => IPP_MAX_NAME_LEN,
+        _ => IPP_MAX_TEXT_LEN,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Domain Enums (PrinterState, JobState, Orientation, PrintQuality, Finishings)
+// ---------------------------------------------------------------------------
+
+/// `resolution` units byte (`3` = dots per inch, `4` = dots per centimeter).
+@derive(Copy, Eq, Show)
+pub enum ResolutionUnits {
+    DotsPerInch
+    DotsPerCentimeter
+}
+
+@inline(always)
+pub fn ResolutionUnits.from_raw(raw: u8) -> Option<ResolutionUnits> {
+    match raw {
+        3u8 => .Some(.DotsPerInch),
+        4u8 => .Some(.DotsPerCentimeter),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn ResolutionUnits.to_raw(u: ResolutionUnits) -> u8 {
+    match u {
+        .DotsPerInch => 3u8,
+        .DotsPerCentimeter => 4u8,
+    }
+}
+
+/// RFC 8011 `printer-state` enum (`3..=5`).
+@derive(Copy, Eq, Show)
+pub enum PrinterState {
+    Idle
+    Processing
+    Stopped
+}
+
+@inline(always)
+pub fn PrinterState.from_raw(raw: i32) -> Option<PrinterState> {
+    match raw {
+        3i32 => .Some(.Idle),
+        4i32 => .Some(.Processing),
+        5i32 => .Some(.Stopped),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn PrinterState.to_raw(s: PrinterState) -> i32 {
+    match s {
+        .Idle => 3i32,
+        .Processing => 4i32,
+        .Stopped => 5i32,
+    }
+}
+
+/// RFC 8011 `job-state` enum (`3..=9`).
+@derive(Copy, Eq, Show)
+pub enum JobState {
+    Pending
+    PendingHeld
+    Processing
+    ProcessingStopped
+    Canceled
+    Aborted
+    Completed
+}
+
+@inline(always)
+pub fn JobState.from_raw(raw: i32) -> Option<JobState> {
+    match raw {
+        3i32 => .Some(.Pending),
+        4i32 => .Some(.PendingHeld),
+        5i32 => .Some(.Processing),
+        6i32 => .Some(.ProcessingStopped),
+        7i32 => .Some(.Canceled),
+        8i32 => .Some(.Aborted),
+        9i32 => .Some(.Completed),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn JobState.to_raw(s: JobState) -> i32 {
+    match s {
+        .Pending => 3i32,
+        .PendingHeld => 4i32,
+        .Processing => 5i32,
+        .ProcessingStopped => 6i32,
+        .Canceled => 7i32,
+        .Aborted => 8i32,
+        .Completed => 9i32,
+    }
+}
+
+/// RFC 8011 `orientation-requested` enum (`3..=6`).
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Portrait
+    Landscape
+    ReverseLandscape
+    ReversePortrait
+}
+
+@inline(always)
+pub fn Orientation.from_raw(raw: i32) -> Option<Orientation> {
+    match raw {
+        3i32 => .Some(.Portrait),
+        4i32 => .Some(.Landscape),
+        5i32 => .Some(.ReverseLandscape),
+        6i32 => .Some(.ReversePortrait),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn Orientation.to_raw(o: Orientation) -> i32 {
+    match o {
+        .Portrait => 3i32,
+        .Landscape => 4i32,
+        .ReverseLandscape => 5i32,
+        .ReversePortrait => 6i32,
+    }
+}
+
+/// RFC 8011 `print-quality` enum (`3..=5`).
+@derive(Copy, Eq, Show)
+pub enum PrintQuality {
+    Draft
+    Normal
+    High
+}
+
+@inline(always)
+pub fn PrintQuality.from_raw(raw: i32) -> Option<PrintQuality> {
+    match raw {
+        3i32 => .Some(.Draft),
+        4i32 => .Some(.Normal),
+        5i32 => .Some(.High),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn PrintQuality.to_raw(q: PrintQuality) -> i32 {
+    match q {
+        .Draft => 3i32,
+        .Normal => 4i32,
+        .High => 5i32,
+    }
+}
+
+/// RFC 8011 / PWG 5100.1 `finishings` enum constants.
+@derive(Copy, Eq, Show)
+pub enum Finishings {
+    None
+    Staple
+    Punch
+    Cover
+    Bind
+    SaddleStitch
+    EdgeStitch
+    StapleTopLeft
+    StapleBottomLeft
+    StapleTopRight
+    StapleBottomRight
+    EdgeStitchLeft
+    EdgeStitchTop
+    EdgeStitchRight
+    EdgeStitchBottom
+    StapleDualLeft
+    StapleDualTop
+    StapleDualRight
+    StapleDualBottom
+    PunchTopLeft
+    PunchBottomLeft
+    PunchTopRight
+    PunchBottomRight
+}
+
+pub fn Finishings.from_raw(raw: i32) -> Option<Finishings> {
+    match raw {
+        3i32 => .Some(.None),
+        4i32 => .Some(.Staple),
+        5i32 => .Some(.Punch),
+        6i32 => .Some(.Cover),
+        7i32 => .Some(.Bind),
+        8i32 => .Some(.SaddleStitch),
+        9i32 => .Some(.EdgeStitch),
+        20i32 => .Some(.StapleTopLeft),
+        21i32 => .Some(.StapleBottomLeft),
+        22i32 => .Some(.StapleTopRight),
+        23i32 => .Some(.StapleBottomRight),
+        24i32 => .Some(.EdgeStitchLeft),
+        25i32 => .Some(.EdgeStitchTop),
+        26i32 => .Some(.EdgeStitchRight),
+        27i32 => .Some(.EdgeStitchBottom),
+        28i32 => .Some(.StapleDualLeft),
+        29i32 => .Some(.StapleDualTop),
+        30i32 => .Some(.StapleDualRight),
+        31i32 => .Some(.StapleDualBottom),
+        70i32 => .Some(.PunchTopLeft),
+        71i32 => .Some(.PunchBottomLeft),
+        72i32 => .Some(.PunchTopRight),
+        73i32 => .Some(.PunchBottomRight),
+        _ => .None,
+    }
+}
+
+pub fn Finishings.to_raw(f: Finishings) -> i32 {
+    match f {
+        .None => 3i32,
+        .Staple => 4i32,
+        .Punch => 5i32,
+        .Cover => 6i32,
+        .Bind => 7i32,
+        .SaddleStitch => 8i32,
+        .EdgeStitch => 9i32,
+        .StapleTopLeft => 20i32,
+        .StapleBottomLeft => 21i32,
+        .StapleTopRight => 22i32,
+        .StapleBottomRight => 23i32,
+        .EdgeStitchLeft => 24i32,
+        .EdgeStitchTop => 25i32,
+        .EdgeStitchRight => 26i32,
+        .EdgeStitchBottom => 27i32,
+        .StapleDualLeft => 28i32,
+        .StapleDualTop => 29i32,
+        .StapleDualRight => 30i32,
+        .StapleDualBottom => 31i32,
+        .PunchTopLeft => 70i32,
+        .PunchBottomLeft => 71i32,
+        .PunchTopRight => 72i32,
+        .PunchBottomRight => 73i32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structured IPP Values (DateTime, Resolution, RangeOfInteger, LangString)
+// ---------------------------------------------------------------------------
+
+/// 11-byte RFC 2579 `DateAndTime` wire value (`ValueTag.DateTime`, `0x31`).
+@derive(Copy, Eq, Show)
+pub struct IppDateTime {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minutes: u8
+    pub seconds: u8
+    pub deci_seconds: u8
+    /// ASCII `'+'` (`0x2B`) or `'-'` (`0x2D`).
+    pub tz_dir: u8
+    pub tz_hours: u8
+    pub tz_minutes: u8
+}
+
+/// Parse an 11-byte RFC 2579 `IppDateTime`.
+@inline(always)
+pub fn IppDateTime.from_bytes(raw: [u8]) -> IppDateTime fails { IppError } {
+    if raw.len() != IPP_DATETIME_LEN {
+        fail .InvalidValueLength {
+            tag: 0x31u8,
+            expected: IPP_DATETIME_LEN,
+            actual: raw.len(),
+        }
+    }
+    IppDateTime {
+        year: std.bytes.load_u16_be(raw, 0u64),
+        month: raw[2u64],
+        day: raw[3u64],
+        hour: raw[4u64],
+        minutes: raw[5u64],
+        seconds: raw[6u64],
+        deci_seconds: raw[7u64],
+        tz_dir: raw[8u64],
+        tz_hours: raw[9u64],
+        tz_minutes: raw[10u64],
+    }
+}
+
+/// Check calendar and timezone offset bounds per RFC 2579 `DateAndTime`.
+@inline(always)
+pub fn IppDateTime.is_valid(dt: IppDateTime) -> bool {
+    dt.month >= 1u8
+        && dt.month <= 12u8
+        && dt.day >= 1u8
+        && dt.day <= 31u8
+        && dt.hour <= 23u8
+        && dt.minutes <= 59u8
+        && dt.seconds <= 60u8
+        && dt.deci_seconds <= 9u8
+        && (dt.tz_dir == 0x2Bu8 || dt.tz_dir == 0x2Du8)
+        && dt.tz_hours <= 13u8
+        && dt.tz_minutes <= 59u8
+}
+
+/// Encode an 11-byte RFC 2579 `IppDateTime` into `dst` at `off`, returning `off + 11`.
+@inline(always)
+pub fn IppDateTime.encode_into(dt: IppDateTime, mut dst: [u8], off: u64) -> u64 fails { IppError } {
+    if dst.len() < off || dst.len() - off < IPP_DATETIME_LEN {
+        fail .BufferTooSmall { needed: off + IPP_DATETIME_LEN, capacity: dst.len() }
+    }
+    store_u16_be(mut dst, off, dt.year)
+    dst[off + 2u64] = dt.month
+    dst[off + 3u64] = dt.day
+    dst[off + 4u64] = dt.hour
+    dst[off + 5u64] = dt.minutes
+    dst[off + 6u64] = dt.seconds
+    dst[off + 7u64] = dt.deci_seconds
+    dst[off + 8u64] = dt.tz_dir
+    dst[off + 9u64] = dt.tz_hours
+    dst[off + 10u64] = dt.tz_minutes
+    off + IPP_DATETIME_LEN
+}
+
+/// 9-byte IPP `resolution` wire value (`ValueTag.Resolution`, `0x32`).
+@derive(Copy, Eq, Show)
+pub struct IppResolution {
+    pub cross_feed: i32
+    pub feed: i32
+    pub units: ResolutionUnits
+}
+
+/// Parse a 9-byte `IppResolution`.
+@inline(always)
+pub fn IppResolution.from_bytes(raw: [u8]) -> IppResolution fails { IppError } {
+    if raw.len() != IPP_RESOLUTION_LEN {
+        fail .InvalidValueLength {
+            tag: 0x32u8,
+            expected: IPP_RESOLUTION_LEN,
+            actual: raw.len(),
+        }
+    }
+    let units_raw: u8 = raw[8u64]
+    let units: ResolutionUnits = match ResolutionUnits.from_raw(units_raw) {
+        .Some(u) => u,
+        .None => fail .InvalidResolutionUnits { units: units_raw },
+    }
+    IppResolution {
+        cross_feed: load_i32_be(raw, 0u64),
+        feed: load_i32_be(raw, 4u64),
+        units,
+    }
+}
+
+/// Encode a 9-byte `IppResolution` into `dst` at `off`, returning `off + 9`.
+@inline(always)
+pub fn IppResolution.encode_into(r: IppResolution, mut dst: [u8], off: u64) -> u64 fails { IppError } {
+    if dst.len() < off || dst.len() - off < IPP_RESOLUTION_LEN {
+        fail .BufferTooSmall { needed: off + IPP_RESOLUTION_LEN, capacity: dst.len() }
+    }
+    store_i32_be(mut dst, off, r.cross_feed)
+    store_i32_be(mut dst, off + 4u64, r.feed)
+    dst[off + 8u64] = r.units.to_raw()
+    off + IPP_RESOLUTION_LEN
+}
+
+/// 8-byte IPP `rangeOfInteger` wire value (`ValueTag.RangeOfInteger`, `0x33`).
+@derive(Copy, Eq, Show)
+pub struct IppRangeOfInteger {
+    pub lower: i32
+    pub upper: i32
+}
+
+/// Parse an 8-byte `IppRangeOfInteger`.
+@inline(always)
+pub fn IppRangeOfInteger.from_bytes(raw: [u8]) -> IppRangeOfInteger fails { IppError } {
+    if raw.len() != IPP_RANGE_LEN {
+        fail .InvalidValueLength {
+            tag: 0x33u8,
+            expected: IPP_RANGE_LEN,
+            actual: raw.len(),
+        }
+    }
+    IppRangeOfInteger {
+        lower: load_i32_be(raw, 0u64),
+        upper: load_i32_be(raw, 4u64),
+    }
+}
+
+/// Encode an 8-byte `IppRangeOfInteger` into `dst` at `off`, returning `off + 8`.
+@inline(always)
+pub fn IppRangeOfInteger.encode_into(r: IppRangeOfInteger, mut dst: [u8], off: u64) -> u64 fails { IppError } {
+    if dst.len() < off || dst.len() - off < IPP_RANGE_LEN {
+        fail .BufferTooSmall { needed: off + IPP_RANGE_LEN, capacity: dst.len() }
+    }
+    store_i32_be(mut dst, off, r.lower)
+    store_i32_be(mut dst, off + 4u64, r.upper)
+    off + IPP_RANGE_LEN
+}
+
+/// Zero-copy slice view over the inner `(language, value)` pair of `TextWithLanguage` / `NameWithLanguage`.
+@derive(Copy)
+pub struct IppLangStringView {
+    pub language: [u8]
+    pub value: [u8]
+}
+
+/// Decode a `TextWithLanguage` (`0x35`) or `NameWithLanguage` (`0x36`) value payload.
+@inline
+pub fn IppLangStringView.parse(
+    raw: [u8],
+    tag: u8,
+    max_value_len: u64,
+    offset: u64,
+) -> IppLangStringView from { raw } fails { IppError } {
+    let n: u64 = raw.len()
+    if n < 4u64 {
+        fail .InvalidLanguageString { offset }
+    }
+    let lang_len: u64 = std.bytes.load_u16_be(raw, 0u64).to_u64()
+    if lang_len > IPP_MAX_LANGUAGE_LEN {
+        fail .StringTooLong { tag, len: lang_len, max: IPP_MAX_LANGUAGE_LEN }
+    }
+    if n - 2u64 < lang_len + 2u64 {
+        fail .InvalidLanguageString { offset }
+    }
+    let lang_slice: [u8] = raw[2u64..2u64 + lang_len]
+    let val_len_off: u64 = 2u64 + lang_len
+    let val_len: u64 = std.bytes.load_u16_be(raw, val_len_off).to_u64()
+    if val_len > max_value_len {
+        fail .StringTooLong { tag, len: val_len, max: max_value_len }
+    }
+    let val_off: u64 = val_len_off + 2u64
+    if n - val_off != val_len {
+        fail .InvalidLanguageString { offset }
+    }
+    let val_slice: [u8] = raw[val_off..val_off + val_len]
+    if !is_valid_utf8(lang_slice) || !is_valid_utf8(val_slice) {
+        fail .InvalidUtf8 { offset }
+    }
+    IppLangStringView {
+        language: lang_slice,
+        value: val_slice,
+    }
+}

@@ -1,0 +1,1003 @@
+/// Comprehensive unit test suite for `ipp_print`:
+/// headers, versions, operations (RFC 8011 + CUPS), status codes (`0x0000..=0x050F`),
+/// all delimiter tags (`0x01..=0x0A`), all value tags (`0x10..=0x4A`), multi-valued
+/// attributes, nested collections up to `MAX_COLLECTION_DEPTH` (`32`), trailing document
+/// payloads, `IppWriter` vs `SliceIppWriter` parity, and exhaustive malformed-input rejection.
+namespace ipp_print
+
+// ---------------------------------------------------------------------------
+// 1. Header, Versions, Operations, Status Codes
+// ---------------------------------------------------------------------------
+
+test "header_versions_operations_and_status_codes" {
+    assert IppVersion.v1_0().to_u16() == 0x0100u16
+    assert IppVersion.v1_1().to_u16() == 0x0101u16
+    assert IppVersion.v2_0().to_u16() == 0x0200u16
+    assert IppVersion.v2_1().to_u16() == 0x0201u16
+    assert IppVersion.v2_2().to_u16() == 0x0202u16
+    assert IppVersion.from_u16(0x0201u16) == IppVersion.v2_1()
+
+    let hdr: IppHeader = IppHeader.new_request(IppVersion.v2_1(), .GetPrinterAttributes, 0x0A55_AA55u32)
+    let buf: [u8; 8] = [0u8; 8]
+    let wrote: u64 = hdr.encode_into(mut buf, 0u64)?
+    assert wrote == 8u64
+    assert buf[0u64] == 0x02u8
+    assert buf[1u64] == 0x01u8
+    assert buf[2u64] == 0x00u8
+    assert buf[3u64] == 0x0Bu8
+    assert buf[4u64] == 0x0Au8
+    assert buf[5u64] == 0x55u8
+    assert buf[6u64] == 0xAAu8
+    assert buf[7u64] == 0x55u8
+
+    let parsed: IppHeader = IppHeader.parse(buf)?
+    assert parsed == hdr
+    assert parsed.version() == IppVersion.v2_1()
+    assert parsed.operation() == .Some(.GetPrinterAttributes)
+
+    // Verify key RFC 8011 + CUPS operations round-trip
+    let ops: [Operation; 20] = [
+        .PrintJob, .PrintUri, .ValidateJob, .CreateJob, .SendDocument, .SendUri,
+        .CancelJob, .GetJobAttributes, .GetJobs, .GetPrinterAttributes,
+        .HoldJob, .ReleaseJob, .RestartJob, .PausePrinter, .ResumePrinter, .PurgeJobs,
+        .CupsGetDefault, .CupsGetPrinters, .CupsGetDocument, .CupsCreateLocalPrinter,
+    ]
+    let oi: u64 = 0u64
+    while oi < 20u64 {
+        let op: Operation = ops[oi]
+        assert Operation.from_raw(op.to_raw()) == .Some(op)
+        oi += 1u64
+    }
+    assert Operation.from_raw(0xFFFFu16) == .None
+
+    // Verify StatusCode ranges 0x0000..=0x0007, 0x0400..=0x0420, 0x0500..=0x050F + Unknown
+    assert StatusCode.from_raw(0x0000u16) == .SuccessfulOk
+    assert StatusCode.SuccessfulOk.is_success()
+    assert !StatusCode.SuccessfulOk.is_client_error()
+    assert !StatusCode.SuccessfulOk.is_server_error()
+
+    assert StatusCode.from_raw(0x040Au16) == .ClientErrorDocumentFormatNotSupported
+    assert StatusCode.ClientErrorDocumentFormatNotSupported.is_client_error()
+    assert !StatusCode.ClientErrorDocumentFormatNotSupported.is_success()
+
+    let sc: u16 = 0x0500u16
+    while sc <= 0x050Fu16 {
+        let code: StatusCode = StatusCode.from_raw(sc)
+        assert code.to_raw() == sc
+        assert code.is_server_error()
+        sc += 1u16
+    }
+
+    let unk: StatusCode = StatusCode.from_raw(0x0599u16)
+    assert unk == .Unknown { raw: 0x0599u16 }
+    assert unk.to_raw() == 0x0599u16
+    assert unk.is_server_error()
+
+    let rhdr: IppHeader = IppHeader.new_response(IppVersion.v2_0(), .ClientErrorForbidden, 42u32)
+    assert rhdr.status_code() == .ClientErrorForbidden
+}
+
+// ---------------------------------------------------------------------------
+// 2. All Delimiter Tags, Empty Groups & Repeated Groups
+// ---------------------------------------------------------------------------
+
+test "all_delimiter_tags_empty_and_repeated_groups" {
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 7u32)
+    w.begin_operation_group("utf-8", "en-us", "")?
+    w.begin_group(.JobAttributes)?
+    w.write_integer("job-id", 101i32)?
+    w.write_enum("job-state", JobState.Completed.to_raw())?
+    // Repeated JobAttributes group (as in Get-Jobs response)
+    w.begin_group(.JobAttributes)?
+    w.write_integer("job-id", 102i32)?
+    w.write_enum("job-state", JobState.Processing.to_raw())?
+    // Empty PrinterAttributes group
+    w.begin_group(.PrinterAttributes)?
+    // Remaining delimiter tags 0x05..=0x0A
+    w.begin_group(.UnsupportedAttributes)?
+    w.write_out_of_band(.Unsupported, "bogus-attr")?
+    w.begin_group(.SubscriptionAttributes)?
+    w.write_integer("notify-subscription-id", 9i32)?
+    w.begin_group(.EventNotificationAttributes)?
+    w.write_keyword("notify-subscribed-event", "job-completed")?
+    w.begin_group(.ResourceAttributes)?
+    w.write_integer("resource-id", 3i32)?
+    w.begin_group(.DocumentAttributes)?
+    w.write_integer("document-number", 1i32)?
+    w.begin_group(.SystemAttributes)?
+    w.write_text("system-name", "print-hub-01")?
+
+    let bytes: Vec<u8> = w.finish()?
+    let view: IppMessageView = IppMessageView.parse(bytes.view_of())?
+    assert view.group_count() == 10u32
+    assert view.payload().len() == 0u64
+
+    let git: IppGroupIter = view.groups()
+    let expected_tags: [DelimiterTag; 10] = [
+        .OperationAttributes,
+        .JobAttributes,
+        .JobAttributes,
+        .PrinterAttributes,
+        .UnsupportedAttributes,
+        .SubscriptionAttributes,
+        .EventNotificationAttributes,
+        .ResourceAttributes,
+        .DocumentAttributes,
+        .SystemAttributes,
+    ]
+    let gi: u64 = 0u64
+    loop {
+        let .Some(g) = git.next() else { break }
+        assert g.tag == expected_tags[gi]
+        assert g.index == gi.to_u32()
+        if gi == 3u64 {
+            // Empty PrinterAttributes group
+            assert g.bytes.len() == 0u64
+            let ait: IppAttrIter = g.attrs()
+            assert ait.next()? is .None
+        }
+        gi += 1u64
+    }
+    assert gi == 10u64
+
+    // find_attr across groups
+    if view.find_attr(.JobAttributes, "job-id")? is .Some(a) {
+        assert a.value is .Integer { value: 101i32 }
+        assert a.group_index == 1u32
+    } else {
+        assert false
+    }
+    if view.find_attr(.SystemAttributes, "system-name")? is .Some(s) {
+        match s.value {
+            .TextWithoutLanguage { text } => assert slice_eq(text, "print-hub-01"),
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert view.find_attr(.PrinterAttributes, "missing")? is .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. All Value Tags (0x10..=0x4A)
+// ---------------------------------------------------------------------------
+
+test "all_out_of_band_value_tags" {
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 11u32)
+    w.begin_group(.PrinterAttributes)?
+    let oob: [ValueTag; 7] = [
+        .Unsupported, .Default, .Unknown, .NoValue,
+        .NotSettable, .DeleteAttribute, .AdminDefine,
+    ]
+    let names: [[u8]; 7] = [
+        "a-unsupported", "a-default", "a-unknown", "a-novalue",
+        "a-notsettable", "a-delete", "a-admin",
+    ]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        assert oob[i].is_out_of_band()
+        w.write_out_of_band(oob[i], names[i])?
+        i += 1u64
+    }
+    let raw: Vec<u8> = w.finish()?
+    let view: IppMessageView = IppMessageView.parse(raw.view_of())?
+    assert view.entry_count() == 7u32
+
+    let it: IppAttrIter = view.attrs()
+    let idx: u64 = 0u64
+    loop {
+        let .Some(e) = it.next()? else { break }
+        assert e.tag == oob[idx]
+        assert slice_eq(e.raw_name, names[idx])
+        assert e.raw_value.len() == 0u64
+        match e.value {
+            .OutOfBand { tag } => assert tag == oob[idx],
+            _ => assert false,
+        }
+        idx += 1u64
+    }
+    assert idx == 7u64
+}
+
+test "integer_boolean_enum_and_extreme_signed_values" {
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 12u32)
+    w.begin_group(.PrinterAttributes)?
+    w.write_integer("i-zero", 0i32)?
+    w.write_integer("i-neg", -123456i32)?
+    w.write_integer("i-min", -2147483647i32 - 1i32)?
+    w.write_integer("i-max", 2147483647i32)?
+    w.write_boolean("b-true", true)?
+    w.write_boolean("b-false", false)?
+    w.write_enum("printer-state", PrinterState.Idle.to_raw())?
+    w.write_enum("orientation-requested", Orientation.Landscape.to_raw())?
+    w.write_enum("print-quality", PrintQuality.High.to_raw())?
+    w.write_enum("finishings", Finishings.StapleTopLeft.to_raw())?
+
+    let raw: Vec<u8> = w.finish()?
+    let view: IppMessageView = IppMessageView.parse(raw.view_of())?
+    assert view.entry_count() == 10u32
+
+    if view.find_attr(.PrinterAttributes, "i-min")? is .Some(e) {
+        assert e.value is .Integer { value: v } && v == -2147483647i32 - 1i32
+    } else {
+        assert false
+    }
+    if view.find_attr(.PrinterAttributes, "i-neg")? is .Some(e) {
+        assert e.value is .Integer { value: -123456i32 }
+    } else {
+        assert false
+    }
+    if view.find_attr(.PrinterAttributes, "b-true")? is .Some(e) {
+        assert e.value is .Boolean { value: true }
+    } else {
+        assert false
+    }
+    if view.find_attr(.PrinterAttributes, "b-false")? is .Some(e) {
+        assert e.value is .Boolean { value: false }
+    } else {
+        assert false
+    }
+    if view.find_attr(.PrinterAttributes, "finishings")? is .Some(e) {
+        match e.value {
+            .Enum { value } => assert Finishings.from_raw(value) == .Some(.StapleTopLeft),
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "structured_datetime_resolution_range_octet_string" {
+    let dt_pos: IppDateTime = IppDateTime {
+        year: 2026u16,
+        month: 12u8,
+        day: 31u8,
+        hour: 23u8,
+        minutes: 59u8,
+        seconds: 59u8,
+        deci_seconds: 9u8,
+        tz_dir: 0x2Bu8, // '+'
+        tz_hours: 5u8,
+        tz_minutes: 30u8,
+    }
+    assert dt_pos.is_valid()
+
+    let dt_neg: IppDateTime = IppDateTime {
+        year: 2026u16,
+        month: 1u8,
+        day: 15u8,
+        hour: 8u8,
+        minutes: 30u8,
+        seconds: 0u8,
+        deci_seconds: 0u8,
+        tz_dir: 0x2Du8, // '-'
+        tz_hours: 3u8,
+        tz_minutes: 0u8,
+    }
+    assert dt_neg.is_valid()
+
+    let dt_bad: IppDateTime = IppDateTime {
+        year: 2026u16, month: 13u8, day: 1u8, hour: 0u8, minutes: 0u8,
+        seconds: 0u8, deci_seconds: 0u8, tz_dir: 0x2Bu8, tz_hours: 0u8, tz_minutes: 0u8,
+    }
+    assert !dt_bad.is_valid()
+
+    let res_dpi: IppResolution = IppResolution {
+        cross_feed: 1200i32,
+        feed: 600i32,
+        units: .DotsPerInch,
+    }
+    let res_dpcm: IppResolution = IppResolution {
+        cross_feed: 236i32,
+        feed: 236i32,
+        units: .DotsPerCentimeter,
+    }
+    let rng: IppRangeOfInteger = IppRangeOfInteger { lower: -50i32, upper: 9999i32 }
+    let raw_bin: [u8; 6] = [0x00u8, 0xFFu8, 0x80u8, 0xFEu8, 0x10u8, 0x20u8]
+
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 13u32)
+    w.begin_group(.PrinterAttributes)?
+    w.write_datetime("printer-current-time", dt_pos)?
+    w.write_datetime("date-time-at-creation", dt_neg)?
+    w.write_resolution("printer-resolution-default", res_dpi)?
+    w.write_resolution("printer-resolution-metric", res_dpcm)?
+    w.write_range_of_integer("copies-supported", rng)?
+    w.write_octet_string("printer-x509-blob", raw_bin)?
+    w.write_octet_string("empty-octet", [])?
+
+    let bytes: Vec<u8> = w.finish()?
+    let view: IppMessageView = IppMessageView.parse(bytes.view_of())?
+
+    if view.find_attr(.PrinterAttributes, "printer-current-time")? is .Some(e) {
+        assert e.value is .DateTime { value } && value == dt_pos
+    } else {
+        assert false
+    }
+    if view.find_attr(.PrinterAttributes, "printer-resolution-default")? is .Some(e) {
+        assert e.value is .Resolution { value } && value == res_dpi
+    } else {
+        assert false
+    }
+    if view.find_attr(.PrinterAttributes, "printer-resolution-metric")? is .Some(e) {
+        assert e.value is .Resolution { value } && value == res_dpcm
+    } else {
+        assert false
+    }
+    if view.find_attr(.PrinterAttributes, "copies-supported")? is .Some(e) {
+        assert e.value is .RangeOfInteger { value } && value == rng
+    } else {
+        assert false
+    }
+    if view.find_attr(.PrinterAttributes, "printer-x509-blob")? is .Some(e) {
+        match e.value {
+            .OctetString { data } => assert slice_eq(data, raw_bin),
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "all_character_string_and_language_tags" {
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 14u32)
+    w.begin_operation_group("utf-8", "pt-br", "ipps://printer.local:631/ipp/print")?
+    w.write_text_with_language("status-message", "pt-br", "Impressão concluída")?
+    w.write_name_with_language("job-name", "ja", "テスト文書")?
+    w.begin_group(.PrinterAttributes)?
+    w.write_text("printer-info", "Color LaserJet Pro")?
+    w.write_name("printer-name", "office-laser")?
+    w.write_keyword("sides-default", "two-sided-long-edge")?
+    w.write_uri("printer-more-info", "https://printer.local/status")?
+    w.write_uri_scheme("reference-uri-schemes-supported", "ipps")?
+    w.write_charset("charset-configured", "utf-8")?
+    w.write_natural_language("natural-language-configured", "en-us")?
+    w.write_mime_media_type("document-format-default", "application/pdf")?
+
+    let bytes: Vec<u8> = w.finish()?
+    let view: IppMessageView = IppMessageView.parse(bytes.view_of())?
+    assert view.group_count() == 2u32
+    assert view.entry_count() == 13u32
+
+    if view.find_attr(.OperationAttributes, "status-message")? is .Some(e) {
+        match e.value {
+            .TextWithLanguage { language, text } => {
+                assert slice_eq(language, "pt-br")
+                assert slice_eq(text, "Impressão concluída")
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    if view.find_attr(.OperationAttributes, "job-name")? is .Some(e) {
+        match e.value {
+            .NameWithLanguage { language, name } => {
+                assert slice_eq(language, "ja")
+                assert slice_eq(name, "テスト文書")
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    if view.find_attr(.PrinterAttributes, "document-format-default")? is .Some(e) {
+        match e.value {
+            .MimeMediaType { value } => assert slice_eq(value, "application/pdf"),
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Multi-Valued Attributes & Nested Collections
+// ---------------------------------------------------------------------------
+
+test "multi_valued_attributes_and_continuations" {
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 20u32)
+    w.begin_group(.PrinterAttributes)?
+    w.write_keyword("media-supported", "na_letter_8.5x11in")?
+    w.write_keyword([], "iso_a4_210x297mm")?
+    w.write_keyword([], "na_legal_8.5x14in")?
+    w.write_enum("operations-supported", Operation.PrintJob.to_raw().to_i32())?
+    w.write_enum([], Operation.CreateJob.to_raw().to_i32())?
+    w.write_enum([], Operation.GetPrinterAttributes.to_raw().to_i32())?
+    w.write_range_of_integer("page-ranges", IppRangeOfInteger { lower: 1i32, upper: 5i32 })?
+    w.write_range_of_integer([], IppRangeOfInteger { lower: 10i32, upper: 12i32 })?
+
+    let bytes: Vec<u8> = w.finish()?
+    let view: IppMessageView = IppMessageView.parse(bytes.view_of())?
+    assert view.entry_count() == 8u32
+
+    let it: IppAttrIter = view.attrs()
+    let media_count: u32 = 0u32
+    let ops_count: u32 = 0u32
+    let range_count: u32 = 0u32
+    let additional_count: u32 = 0u32
+    loop {
+        let .Some(e) = it.next()? else { break }
+        assert e.collection_depth == 0u16
+        if e.is_additional {
+            assert e.raw_name.len() == 0u64
+            additional_count += 1u32
+        } else {
+            assert slice_eq(e.raw_name, e.attr_name)
+        }
+        if slice_eq(e.attr_name, "media-supported") {
+            media_count += 1u32
+        } else if slice_eq(e.attr_name, "operations-supported") {
+            ops_count += 1u32
+        } else if slice_eq(e.attr_name, "page-ranges") {
+            range_count += 1u32
+        }
+    }
+    assert media_count == 3u32
+    assert ops_count == 3u32
+    assert range_count == 2u32
+    assert additional_count == 5u32
+}
+
+test "nested_collections_and_multi_valued_collections" {
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 21u32)
+    w.begin_group(.PrinterAttributes)?
+
+    // Multi-valued collection attribute: media-col-ready = [ { ... }, { ... } ]
+    // First collection (with nested media-size collection)
+    w.begin_collection("media-col-ready")?
+    w.write_member_name("media-bottom-margin")?
+    w.write_integer([], 423i32)?
+    w.write_member_name("media-size")?
+    w.begin_collection([])?
+    w.write_member_name("x-dimension")?
+    w.write_integer([], 21590i32)?
+    w.write_member_name("y-dimension")?
+    w.write_integer([], 27940i32)?
+    w.end_collection()?
+    w.write_member_name("media-source")?
+    w.write_keyword([], "tray-1")?
+    // Multi-valued member inside collection (allowed by RFC 8010)
+    w.write_member_name("media-type")?
+    w.write_keyword([], "stationery")?
+    w.write_keyword([], "stationery-letterhead")?
+    w.end_collection()?
+
+    // Second collection in same multi-valued attribute (name = [])
+    w.begin_collection([])?
+    w.write_member_name("media-size")?
+    w.begin_collection([])?
+    w.write_member_name("x-dimension")?
+    w.write_integer([], 21000i32)?
+    w.write_member_name("y-dimension")?
+    w.write_integer([], 29700i32)?
+    w.end_collection()?
+    w.write_member_name("media-source")?
+    w.write_keyword([], "tray-2")?
+    w.end_collection()?
+
+    let bytes: Vec<u8> = w.finish()?
+    let view: IppMessageView = IppMessageView.parse(bytes.view_of())?
+
+    let it: IppAttrIter = view.attrs()
+    let beg_count: u32 = 0u32
+    let end_count: u32 = 0u32
+    let max_depth: u16 = 0u16
+    let member_count: u32 = 0u32
+    loop {
+        let .Some(e) = it.next()? else { break }
+        assert slice_eq(e.attr_name, "media-col-ready")
+        if e.collection_depth > max_depth {
+            max_depth = e.collection_depth
+        }
+        if e.tag == .BegCollection {
+            beg_count += 1u32
+        } else if e.tag == .EndCollection {
+            end_count += 1u32
+        } else if e.tag == .MemberAttrName {
+            member_count += 1u32
+        }
+    }
+    assert beg_count == 4u32
+    assert end_count == 4u32
+    assert max_depth == 2u16
+    assert member_count == 10u32
+}
+
+priv fn build_nested_collection_wire(depth: u16) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Header: IPP 2.0, SuccessfulOk, req_id = 1
+    b.push_byte(2u8)
+    b.push_byte(0u8)
+    b.push_u16_be(0u16)
+    b.push_u32_be(1u32)
+    // PrinterAttributes
+    b.push_byte(0x04u8)
+    // First BegCollection named "deep"
+    b.push_byte(0x34u8)
+    b.push_u16_be(4u16)
+    b.push_bytes("deep")
+    b.push_u16_be(0u16)
+    let d: u16 = 1u16
+    while d < depth {
+        b.push_byte(0x4Au8)
+        b.push_u16_be(0u16)
+        b.push_u16_be(1u16)
+        b.push_byte(0x78u8) // 'x'
+        b.push_byte(0x34u8)
+        b.push_u16_be(0u16)
+        b.push_u16_be(0u16)
+        d += 1u16
+    }
+    let c: u16 = 0u16
+    while c < depth {
+        b.push_byte(0x37u8)
+        b.push_u16_be(0u16)
+        b.push_u16_be(0u16)
+        c += 1u16
+    }
+    b.push_byte(0x03u8)
+    let src: [u8] = b.view_of()
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+test "collection_max_depth_32_accepted_and_33_rejected" {
+    let ok32: Vec<u8> = build_nested_collection_wire(32u16)
+    let view: IppMessageView = IppMessageView.parse(ok32.view_of())?
+    assert view.group_count() == 1u32
+
+    let bad33: Vec<u8> = build_nested_collection_wire(33u16)
+    let hit_limit: bool = false
+    let _ = IppMessageView.parse(bad33.view_of()) catch {
+        IppError.CollectionDepthExceeded { depth, max_depth } => {
+            assert depth == 33u16
+            assert max_depth == 32u16
+            hit_limit = true
+            view
+        }
+        _ => {
+            assert false
+            view
+        }
+    }
+    assert hit_limit
+}
+
+// ---------------------------------------------------------------------------
+// 5. Trailing Document Payload, Minimal Message & SliceIppWriter Parity
+// ---------------------------------------------------------------------------
+
+test "trailing_document_payload_and_minimal_empty_message" {
+    // Minimal 9-byte valid IPP message (no groups, empty payload)
+    let minimal: [u8; 9] = [0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x03u8]
+    let mv: IppMessageView = IppMessageView.parse(minimal)?
+    assert mv.header().version() == IppVersion.v1_1()
+    assert mv.group_count() == 0u32
+    assert mv.entry_count() == 0u32
+    assert mv.payload().len() == 0u64
+    assert mv.end_of_attributes_offset() == 8u64
+
+    // Print-Job with trailing binary PDF document payload
+    let doc_payload: [u8; 16] = [
+        0x25u8, 0x50u8, 0x44u8, 0x46u8, 0x2Du8, 0x31u8, 0x2Eu8, 0x37u8,
+        0x0Au8, 0x25u8, 0xE2u8, 0xE3u8, 0xCFu8, 0xD3u8, 0x0Au8, 0x00u8,
+    ]
+    let w: IppWriter = IppWriter.new_request(IppVersion.v2_0(), .PrintJob, 9001u32)
+    w.begin_operation_group("utf-8", "en", "ipp://localhost:631/printers/laser")?
+    w.write_name("requesting-user-name", "alice")?
+    w.write_name("job-name", "invoice.pdf")?
+    w.write_mime_media_type("document-format", "application/pdf")?
+    w.begin_group(.JobAttributes)?
+    w.write_integer("copies", 2i32)?
+    w.write_keyword("sides", "two-sided-long-edge")?
+    let encoded: Vec<u8> = w.finish_with_payload(doc_payload)?
+
+    let view: IppMessageView = IppMessageView.parse(encoded.view_of())?
+    assert view.header().operation() == .Some(.PrintJob)
+    assert view.header().request_id == 9001u32
+    assert view.group_count() == 2u32
+    assert slice_eq(view.payload(), doc_payload)
+}
+
+test "slice_writer_and_dynamic_writer_exact_parity" {
+    let dt: IppDateTime = IppDateTime {
+        year: 2026u16, month: 6u8, day: 15u8, hour: 14u8, minutes: 20u8,
+        seconds: 5u8, deci_seconds: 3u8, tz_dir: 0x2Du8, tz_hours: 4u8, tz_minutes: 0u8,
+    }
+    let res: IppResolution = IppResolution { cross_feed: 600i32, feed: 600i32, units: .DotsPerInch }
+    let rng: IppRangeOfInteger = IppRangeOfInteger { lower: 1i32, upper: 999i32 }
+    let pay: [u8; 5] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8]
+
+    // 1. Dynamic IppWriter
+    let dw: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 55u32)
+    dw.begin_operation_group("utf-8", "en", "")?
+    dw.begin_group(.PrinterAttributes)?
+    dw.write_boolean("color-supported", true)?
+    dw.write_datetime("printer-current-time", dt)?
+    dw.write_resolution("printer-resolution-default", res)?
+    dw.write_range_of_integer("copies-supported", rng)?
+    dw.begin_collection("media-col-default")?
+    dw.write_member_name("media-type")?
+    dw.write_keyword([], "stationery")?
+    dw.end_collection()?
+    dw.write_out_of_band(.NoValue, "printer-alert")?
+    let dyn_bytes: Vec<u8> = dw.finish_with_payload(pay)?
+
+    // 2. Zero-alloc SliceIppWriter
+    let sbuf: [u8; 512] = [0u8; 512]
+    let sw: SliceIppWriter = SliceIppWriter.begin_response(mut sbuf, IppVersion.v2_0(), .SuccessfulOk, 55u32)?
+    sw.begin_group(mut sbuf, .OperationAttributes)?
+    sw.write_string(mut sbuf, .Charset, "attributes-charset", "utf-8")?
+    sw.write_string(mut sbuf, .NaturalLanguage, "attributes-natural-language", "en")?
+    sw.begin_group(mut sbuf, .PrinterAttributes)?
+    sw.write_boolean(mut sbuf, "color-supported", true)?
+    sw.write_datetime(mut sbuf, "printer-current-time", dt)?
+    sw.write_resolution(mut sbuf, "printer-resolution-default", res)?
+    sw.write_range_of_integer(mut sbuf, "copies-supported", rng)?
+    sw.begin_collection(mut sbuf, "media-col-default")?
+    sw.write_member_name(mut sbuf, "media-type")?
+    sw.write_string(mut sbuf, .Keyword, [], "stationery")?
+    sw.end_collection(mut sbuf)?
+    sw.write_out_of_band(mut sbuf, .NoValue, "printer-alert")?
+    let sw_len: u64 = sw.finish_with_payload(mut sbuf, pay)?
+
+    assert sw_len == dyn_bytes.len()
+    assert slice_eq(sbuf[0u64..sw_len], dyn_bytes.view_of())
+
+    // 3. reencode_message_into_slice exact byte-for-byte round-trip
+    let view: IppMessageView = IppMessageView.parse(dyn_bytes.view_of())?
+    let rbuf: [u8; 512] = [0u8; 512]
+    let rlen: u64 = reencode_message_into_slice(view, mut rbuf)?
+    assert rlen == dyn_bytes.len()
+    assert slice_eq(rbuf[0u64..rlen], dyn_bytes.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Error, Truncation, Validation & State Rejection Tests
+// ---------------------------------------------------------------------------
+
+priv fn try_parse_ok(raw: [u8]) -> bool fails { IppError } {
+    let _ = IppMessageView.parse(raw)?
+    true
+}
+
+priv fn expect_parse_error(raw: [u8]) -> IppError {
+    let err: IppError = .MissingEndOfAttributes
+    let failed: bool = false
+    let _ = try_parse_ok(raw) catch {
+        e => {
+            err = e
+            failed = true
+            false
+        }
+    }
+    assert failed
+    err
+}
+
+test "errors_truncated_header_missing_end_and_bad_tags" {
+    // Truncated headers (0..7 bytes)
+    assert expect_parse_error([]) is .Truncated { needed: 8u64, available: 0u64 }
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]) is .Truncated { needed: 8u64, available: 7u64 }
+
+    // Missing EndOfAttributes
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]) is .MissingEndOfAttributes
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x01u8]) is .MissingEndOfAttributes
+
+    // Invalid tags (0x00, 0x0B, 0x14, 0x43, 0x4B, 0xFF)
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x00u8]) is .InvalidTag { tag: 0x00u8, offset: 8u64 }
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x0Bu8]) is .InvalidTag { tag: 0x0Bu8, offset: 8u64 }
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8, 0x14u8]) is .InvalidTag { tag: 0x14u8, offset: 9u64 }
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8, 0x43u8]) is .InvalidTag { tag: 0x43u8, offset: 9u64 }
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8, 0x4Bu8]) is .InvalidTag { tag: 0x4Bu8, offset: 9u64 }
+
+    // Value tag before any group delimiter
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        0x21u8, 0u8, 1u8, 0x61u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8, 0x03u8,
+    ]) is .AttributeBeforeGroup { tag: 0x21u8, offset: 8u64 }
+
+    // Truncated attribute name / value
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8, 0x21u8, 0u8]) is .Truncated { .. }
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8, 0x21u8, 0u8, 5u8, 0x61u8]) is .Truncated { .. }
+    assert expect_parse_error([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8, 0x21u8, 0u8, 1u8, 0x61u8, 0u8, 4u8, 0u8, 0u8]) is .Truncated { .. }
+}
+
+test "errors_value_validation_lengths_utf8_and_orphan" {
+    // Integer length != 4
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x21u8, 0u8, 1u8, 0x61u8, 0u8, 2u8, 0u8, 1u8, 0x03u8,
+    ]) is .InvalidValueLength { tag: 0x21u8, expected: 4u64, actual: 2u64 }
+
+    // Boolean invalid value byte (0x02)
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x22u8, 0u8, 1u8, 0x62u8, 0u8, 1u8, 0x02u8, 0x03u8,
+    ]) is .InvalidBooleanValue { raw: 2u8 }
+
+    // Out-of-band non-empty value
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x13u8, 0u8, 1u8, 0x61u8, 0u8, 1u8, 0x00u8, 0x03u8,
+    ]) is .InvalidValueLength { tag: 0x13u8, expected: 0u64, actual: 1u64 }
+
+    // Resolution bad units (units = 9)
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x32u8, 0u8, 1u8, 0x72u8, 0u8, 9u8,
+        0u8, 0u8, 2u8, 0x58u8, 0u8, 0u8, 2u8, 0x58u8, 9u8, 0x03u8,
+    ]) is .InvalidResolutionUnits { units: 9u8 }
+
+    // Malformed TextWithLanguage (short payload < 4B)
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x35u8, 0u8, 1u8, 0x74u8, 0u8, 3u8, 0u8, 1u8, 0x65u8, 0x03u8,
+    ]) is .InvalidLanguageString { .. }
+
+    // Invalid UTF-8 in keyword value (0xFF 0xFE)
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x44u8, 0u8, 1u8, 0x6Bu8, 0u8, 2u8, 0xFFu8, 0xFEu8, 0x03u8,
+    ]) is .InvalidUtf8 { .. }
+
+    // Charset > 63 bytes
+    let over_cs: std.bytes.Bytes = std.bytes.Bytes.new()
+    over_cs.push_bytes([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x01u8, 0x47u8, 0u8, 1u8, 0x63u8, 0u8, 64u8])
+    let ci: u64 = 0u64
+    while ci < 64u64 {
+        over_cs.push_byte(0x61u8)
+        ci += 1u64
+    }
+    over_cs.push_byte(0x03u8)
+    assert expect_parse_error(over_cs.view_of()) is .StringTooLong { tag: 0x47u8, len: 64u64, max: 63u64 }
+
+    // Orphan additional value (name_len == 0 as first entry in group)
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x21u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8, 0x03u8,
+    ]) is .OrphanAdditionalValue { offset: 9u64 }
+}
+
+priv fn try_begin_small(mut buf: [u8]) -> bool fails { IppError } {
+    let _ = SliceIppWriter.begin_request(mut buf, IppVersion.v2_0(), .PrintJob, 1u32)?
+    true
+}
+
+test "errors_malformed_collections_and_writer_state" {
+    // EndCollection at depth 0
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x37u8, 0u8, 0u8, 0u8, 0u8, 0x03u8,
+    ]) is .InvalidCollection { .. }
+
+    // MemberAttrName at depth 0
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x4Au8, 0u8, 0u8, 0u8, 1u8, 0x61u8, 0x03u8,
+    ]) is .InvalidCollection { .. }
+
+    // Unclosed collection at EndOfAttributes
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x34u8, 0u8, 1u8, 0x63u8, 0u8, 0u8, 0x03u8,
+    ]) is .InvalidCollection { .. }
+
+    // Named attribute inside collection (violates RFC 8010 Section 3.1.6)
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x34u8, 0u8, 1u8, 0x63u8, 0u8, 0u8,
+        0x4Au8, 0u8, 1u8, 0x62u8, 0u8, 1u8, 0x6Du8,
+        0x37u8, 0u8, 0u8, 0u8, 0u8, 0x03u8,
+    ]) is .InvalidCollection { .. }
+
+    // MemberAttrName immediately followed by EndCollection (missing member value)
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x34u8, 0u8, 1u8, 0x63u8, 0u8, 0u8,
+        0x4Au8, 0u8, 0u8, 0u8, 1u8, 0x6Du8,
+        0x37u8, 0u8, 0u8, 0u8, 0u8, 0x03u8,
+    ]) is .InvalidCollection { .. }
+
+    // Bare value inside collection without MemberAttrName
+    assert expect_parse_error([
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x04u8,
+        0x34u8, 0u8, 1u8, 0x63u8, 0u8, 0u8,
+        0x21u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8,
+        0x37u8, 0u8, 0u8, 0u8, 0u8, 0x03u8,
+    ]) is .InvalidCollection { .. }
+
+    // SliceIppWriter BufferTooSmall
+    let tiny: [u8; 4] = [0u8; 4]
+    let got_small: bool = false
+    let _ = try_begin_small(mut tiny) catch {
+        IppError.BufferTooSmall { .. } => {
+            got_small = true
+            false
+        }
+        _ => {
+            assert false
+            false
+        }
+    }
+    assert got_small
+
+    // Writer InvalidWriterState: attribute before group, unclosed collection on finish
+    let sbuf: [u8; 64] = [0u8; 64]
+    let sw: SliceIppWriter = SliceIppWriter.begin_request(mut sbuf, IppVersion.v2_0(), .PrintJob, 1u32)?
+    let got_state_err: bool = false
+    sw.write_integer(mut sbuf, "copies", 1i32) catch {
+        IppError.InvalidWriterState => { got_state_err = true }
+        _ => { assert false }
+    }
+    assert got_state_err
+
+    sw.begin_group(mut sbuf, .JobAttributes)?
+    sw.begin_collection(mut sbuf, "media-col")?
+    let got_unclosed: bool = false
+    let _ = sw.finish(mut sbuf) catch {
+        IppError.InvalidWriterState => {
+            got_unclosed = true
+            0u64
+        }
+        _ => {
+            assert false
+            0u64
+        }
+    }
+    assert got_unclosed
+}
+
+// ---------------------------------------------------------------------------
+// 7. Upstream Wire Vectors, Empty Collections & UTF-8 Edge Cases
+// ---------------------------------------------------------------------------
+
+test "upstream_wire_vectors_single_array_collection_and_payload" {
+    // Matches RFC 8010 / ipp.rs canonical wire byte vectors
+    let single_vec: [u8; 23] = [
+        1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x04u8,
+        0x21u8, 0x00u8, 0x04u8, 0x74u8, 0x65u8, 0x73u8, 0x74u8,
+        0x00u8, 0x04u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8,
+        0x03u8,
+    ]
+    let v1: IppMessageView = IppMessageView.parse(single_vec)?
+    assert v1.header().version() == IppVersion.v1_1()
+    assert v1.wire_len() == 23u64
+    assert v1.attrs_bytes().len() == 14u64
+    if v1.find_attr(.PrinterAttributes, "test")? is .Some(e) {
+        assert e.value is .Integer { value: 0x1234_5678i32 }
+    } else {
+        assert false
+    }
+
+    // Multi-value integer array + trailing payload "foo"
+    let arr_pay: [u8; 35] = [
+        1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8,
+        0x04u8,
+        0x21u8, 0x00u8, 0x04u8, 0x74u8, 0x65u8, 0x73u8, 0x74u8,
+        0x00u8, 0x04u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8,
+        0x21u8, 0x00u8, 0x00u8,
+        0x00u8, 0x04u8, 0x77u8, 0x65u8, 0x43u8, 0x21u8,
+        0x03u8,
+        0x66u8, 0x6Fu8, 0x6Fu8,
+    ]
+    let v2: IppMessageView = IppMessageView.parse(arr_pay)?
+    assert v2.header().request_id == 3u32
+    assert slice_eq(v2.payload(), "foo")
+    let it: IppAttrIter = v2.attrs()
+    if it.next()? is .Some(e0) {
+        assert !e0.is_additional && e0.value is .Integer { value: 0x1234_5678i32 }
+    } else {
+        assert false
+    }
+    if it.next()? is .Some(e1) {
+        assert e1.is_additional && e1.value is .Integer { value: 0x7765_4321i32 }
+        assert slice_eq(e1.attr_name, "test")
+    } else {
+        assert false
+    }
+
+    // Collection vector: coll = { abcd: Keyword("key") }
+    let coll_vec: [u8; 41] = [
+        1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x04u8,
+        0x34u8, 0u8, 4u8, 0x63u8, 0x6Fu8, 0x6Cu8, 0x6Cu8, 0u8, 0u8,
+        0x4Au8, 0u8, 0u8, 0u8, 4u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8,
+        0x44u8, 0u8, 0u8, 0u8, 3u8, 0x6Bu8, 0x65u8, 0x79u8,
+        0x37u8, 0u8, 0u8, 0u8, 0u8,
+        0x03u8,
+    ]
+    let v3: IppMessageView = IppMessageView.parse(coll_vec)?
+    assert v3.entry_count() == 4u32
+}
+
+test "empty_collection_and_all_domain_enum_roundtrips" {
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_2(), .SuccessfulOk, 33u32)
+    w.begin_group(.PrinterAttributes)?
+    w.begin_collection("empty-col")?
+    w.end_collection()?
+    let bytes: Vec<u8> = w.finish()?
+    let v: IppMessageView = IppMessageView.parse(bytes.view_of())?
+    assert v.entry_count() == 2u32
+
+    // Domain enum round-trips
+    assert PrinterState.from_raw(3i32) == .Some(.Idle)
+    assert PrinterState.from_raw(4i32) == .Some(.Processing)
+    assert PrinterState.from_raw(5i32) == .Some(.Stopped)
+    assert PrinterState.from_raw(99i32) == .None
+
+    let js: i32 = 3i32
+    while js <= 9i32 {
+        assert JobState.from_raw(js) is .Some(s) && s.to_raw() == js
+        js += 1i32
+    }
+    assert JobState.from_raw(2i32) == .None
+
+    let ori: i32 = 3i32
+    while ori <= 6i32 {
+        assert Orientation.from_raw(ori) is .Some(o) && o.to_raw() == ori
+        ori += 1i32
+    }
+    assert PrintQuality.from_raw(3i32) == .Some(.Draft)
+    assert PrintQuality.from_raw(4i32) == .Some(.Normal)
+    assert PrintQuality.from_raw(5i32) == .Some(.High)
+    assert PrintQuality.from_raw(6i32) == .None
+}
+
+test "utf8_validator_multibyte_and_rejects_overlongs_surrogates" {
+    assert is_valid_utf8("ascii-123")
+    // 2-byte (é = C3 A9), 3-byte (漢 = E6 BC A2), 4-byte (😀 = F0 9F 98 80)
+    assert is_valid_utf8([0xC3u8, 0xA9u8, 0xE6u8, 0xBCu8, 0xA2u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+    // Overlong 2-byte NUL (C0 80)
+    assert !is_valid_utf8([0xC0u8, 0x80u8])
+    // Overlong 3-byte (E0 80 80)
+    assert !is_valid_utf8([0xE0u8, 0x80u8, 0x80u8])
+    // UTF-16 surrogate U+D800 (ED A0 80)
+    assert !is_valid_utf8([0xEDu8, 0xA0u8, 0x80u8])
+    // Above U+10FFFF (F4 90 80 80)
+    assert !is_valid_utf8([0xF4u8, 0x90u8, 0x80u8, 0x80u8])
+    // Truncated 4-byte sequence
+    assert !is_valid_utf8([0xF0u8, 0x9Fu8, 0x98u8])
+}
+
+test "writer_enforces_max_collection_depth_and_string_limits" {
+    // IppWriter rejects collection depth 33
+    let w: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 1u32)
+    w.begin_group(.PrinterAttributes)?
+    w.begin_collection("c")?
+    let d: u16 = 1u16
+    while d < 32u16 {
+        w.write_member_name("m")?
+        w.begin_collection([])?
+        d += 1u16
+    }
+    w.write_member_name("m")?
+    let hit_depth: bool = false
+    w.begin_collection([]) catch {
+        IppError.CollectionDepthExceeded { depth: 33u16, max_depth: 32u16 } => {
+            hit_depth = true
+        }
+        _ => { assert false }
+    }
+    assert hit_depth
+
+    // IppWriter rejects charset > 63 bytes
+    let long_cs: [u8; 64] = [0x61u8; 64]
+    let w2: IppWriter = IppWriter.new_response(IppVersion.v2_0(), .SuccessfulOk, 2u32)
+    w2.begin_group(.OperationAttributes)?
+    let hit_len: bool = false
+    w2.write_charset("attributes-charset", long_cs) catch {
+        IppError.StringTooLong { tag: 0x47u8, len: 64u64, max: 63u64 } => {
+            hit_len = true
+        }
+        _ => { assert false }
+    }
+    assert hit_len
+}
+

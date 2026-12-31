@@ -1,0 +1,811 @@
+/// RFC 8010 / RFC 8011 IPP wire message serializers:
+/// - `SliceIppWriter` (`@derive(Copy, Eq, Show)`): streaming **zero-allocation** encoder
+///   writing directly into a caller-provided `mut [u8]` buffer.
+/// - `IppWriter`: growable encoder backed by `std.bytes.Bytes` emitting `Vec<u8>`.
+/// - `reencode_message_into_slice`: zero-allocation canonical round-trip re-encoder.
+///
+/// Both writers enforce RFC 8010 framing invariants: group delimiters before attributes,
+/// valid multi-valued continuations (`name == []`), balanced `BegCollection` /
+/// `MemberAttrName` / `EndCollection` nesting up to `MAX_COLLECTION_DEPTH` (`32`),
+/// RFC string length & UTF-8 bounds, and terminating `0x03 EndOfAttributes` + optional payload.
+namespace ipp_print
+
+// ---------------------------------------------------------------------------
+// Shared Writer State Machine (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct WriterState {
+    in_group: bool
+    has_attr_in_group: bool
+    depth: u16
+    in_member_mask: u64
+    member_has_val_mask: u64
+    ended: bool
+}
+
+@inline(always)
+priv fn WriterState.new() -> WriterState {
+    WriterState {
+        in_group: false,
+        has_attr_in_group: false,
+        depth: 0u16,
+        in_member_mask: 0u64,
+        member_has_val_mask: 0u64,
+        ended: false,
+    }
+}
+
+@inline
+priv fn WriterState.check_begin_group(mut st: WriterState, tag: DelimiterTag) fails { IppError } {
+    if st.ended || st.depth > 0u16 || tag == .EndOfAttributes {
+        fail .InvalidWriterState
+    }
+    st.in_group = true
+    st.has_attr_in_group = false
+}
+
+@inline
+priv fn WriterState.check_value_entry(
+    mut st: WriterState,
+    tag: ValueTag,
+    name: [u8],
+) fails { IppError } {
+    if st.ended || !st.in_group {
+        fail .InvalidWriterState
+    }
+    let nlen: u64 = name.len()
+    if nlen > IPP_MAX_NAME_LEN {
+        fail .StringTooLong { tag: tag.to_raw(), len: nlen, max: IPP_MAX_NAME_LEN }
+    }
+    if nlen > 0u64 && !is_valid_utf8(name) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+
+    if st.depth == 0u16 {
+        if tag == .EndCollection || tag == .MemberAttrName {
+            fail .InvalidWriterState
+        }
+        if nlen == 0u64 {
+            if !st.has_attr_in_group {
+                fail .InvalidWriterState
+            }
+        } else {
+            st.has_attr_in_group = true
+        }
+        if tag == .BegCollection {
+            st.depth = 1u16
+            st.in_member_mask = st.in_member_mask & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+            st.member_has_val_mask = st.member_has_val_mask & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        }
+    } else {
+        if nlen != 0u64 {
+            fail .InvalidWriterState
+        }
+        let bit: u64 = 1u64 << (st.depth - 1u16).to_u64()
+        let not_bit: u64 = bit ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let has_member: bool = (st.in_member_mask & bit) != 0u64
+        let member_has_val: bool = (st.member_has_val_mask & bit) != 0u64
+
+        if tag == .MemberAttrName {
+            if has_member && !member_has_val {
+                fail .InvalidWriterState
+            }
+            st.in_member_mask = st.in_member_mask | bit
+            st.member_has_val_mask = st.member_has_val_mask & not_bit
+        } else if tag == .EndCollection {
+            if has_member && !member_has_val {
+                fail .InvalidWriterState
+            }
+            st.in_member_mask = st.in_member_mask & not_bit
+            st.member_has_val_mask = st.member_has_val_mask & not_bit
+            st.depth -= 1u16
+            if st.depth > 0u16 {
+                let parent_bit: u64 = 1u64 << (st.depth - 1u16).to_u64()
+                st.member_has_val_mask = st.member_has_val_mask | parent_bit
+            }
+        } else if tag == .BegCollection {
+            if !has_member {
+                fail .InvalidWriterState
+            }
+            if st.depth >= MAX_COLLECTION_DEPTH {
+                fail .CollectionDepthExceeded {
+                    depth: st.depth + 1u16,
+                    max_depth: MAX_COLLECTION_DEPTH,
+                }
+            }
+            st.depth += 1u16
+            let child_bit: u64 = 1u64 << (st.depth - 1u16).to_u64()
+            let not_child: u64 = child_bit ^ 0xFFFF_FFFF_FFFF_FFFFu64
+            st.in_member_mask = st.in_member_mask & not_child
+            st.member_has_val_mask = st.member_has_val_mask & not_child
+        } else {
+            if !has_member {
+                fail .InvalidWriterState
+            }
+            st.member_has_val_mask = st.member_has_val_mask | bit
+        }
+    }
+}
+
+@inline
+priv fn WriterState.check_finish(mut st: WriterState) fails { IppError } {
+    if st.ended || st.depth > 0u16 {
+        fail .InvalidWriterState
+    }
+    st.ended = true
+}
+
+@inline
+priv fn validate_string_payload(tag: ValueTag, value: [u8]) fails { IppError } {
+    if !tag.is_char_string() {
+        fail .InvalidWriterState
+    }
+    let len: u64 = value.len()
+    if tag == .MemberAttrName && len == 0u64 {
+        fail .InvalidWriterState
+    }
+    let max_len: u64 = tag.max_char_string_len()
+    if len > max_len {
+        fail .StringTooLong { tag: tag.to_raw(), len, max: max_len }
+    }
+    if !is_valid_utf8(value) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc SliceIppWriter
+// ---------------------------------------------------------------------------
+
+/// Streaming zero-allocation IPP wire encoder writing directly into a caller-provided `mut [u8]`.
+@derive(Copy, Eq, Show)
+pub struct SliceIppWriter {
+    priv pos: u64
+    priv state: WriterState
+}
+
+/// Begin writing an IPP message header into `dst` starting at offset `0`.
+@inline
+pub fn SliceIppWriter.begin(mut dst: [u8], header: IppHeader) -> SliceIppWriter fails { IppError } {
+    let pos: u64 = header.encode_into(mut dst, 0u64)?
+    SliceIppWriter {
+        pos,
+        state: WriterState.new(),
+    }
+}
+
+/// Begin writing an IPP request header into `dst`.
+@inline
+pub fn SliceIppWriter.begin_request(
+    mut dst: [u8],
+    version: IppVersion,
+    operation: Operation,
+    request_id: u32,
+) -> SliceIppWriter fails { IppError } {
+    SliceIppWriter.begin(mut dst, IppHeader.new_request(version, operation, request_id))?
+}
+
+/// Begin writing an IPP response header into `dst`.
+@inline
+pub fn SliceIppWriter.begin_response(
+    mut dst: [u8],
+    version: IppVersion,
+    status: StatusCode,
+    request_id: u32,
+) -> SliceIppWriter fails { IppError } {
+    SliceIppWriter.begin(mut dst, IppHeader.new_response(version, status, request_id))?
+}
+
+/// Number of bytes written into `dst` so far.
+@inline(always)
+pub fn SliceIppWriter.len(w: SliceIppWriter) -> u64 {
+    w.pos
+}
+
+/// Emit a group delimiter tag (`OperationAttributes`, `JobAttributes`, `PrinterAttributes`, etc.).
+@inline
+pub fn SliceIppWriter.begin_group(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    tag: DelimiterTag,
+) fails { IppError } {
+    w.state.check_begin_group(tag)?
+    if dst.len() < w.pos || dst.len() - w.pos < 1u64 {
+        fail .BufferTooSmall { needed: w.pos + 1u64, capacity: dst.len() }
+    }
+    dst[w.pos] = tag.to_raw()
+    w.pos += 1u64
+}
+
+@inline
+priv fn SliceIppWriter.write_raw_entry(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    tag: ValueTag,
+    name: [u8],
+    val_len: u64,
+) -> u64 fails { IppError } {
+    if val_len > 65535u64 {
+        fail .InvalidWriterState
+    }
+    let nlen: u64 = name.len()
+    let total: u64 = 5u64 + nlen + val_len
+    if dst.len() < w.pos || dst.len() - w.pos < total {
+        fail .BufferTooSmall { needed: w.pos + total, capacity: dst.len() }
+    }
+    w.state.check_value_entry(tag, name)?
+    let p: u64 = w.pos
+    dst[p] = tag.to_raw()
+    store_u16_be(mut dst, p + 1u64, nlen.to_u16())
+    if nlen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[p + 3u64..p + 3u64 + nlen], name)
+    }
+    let vlen_off: u64 = p + 3u64 + nlen
+    store_u16_be(mut dst, vlen_off, val_len.to_u16())
+    let val_off: u64 = vlen_off + 2u64
+    w.pos = val_off + val_len
+    val_off
+}
+
+/// Write an out-of-band value (`Unsupported`, `Unknown`, `NoValue`, `NotSettable`, etc.).
+@inline
+pub fn SliceIppWriter.write_out_of_band(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    tag: ValueTag,
+    name: [u8],
+) fails { IppError } {
+    if !tag.is_out_of_band() {
+        fail .InvalidWriterState
+    }
+    let _ = w.write_raw_entry(mut dst, tag, name, 0u64)?
+}
+
+/// Write a 4-byte signed `Integer` attribute (pass `name = []` for multi-valued continuation).
+@inline
+pub fn SliceIppWriter.write_integer(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    value: i32,
+) fails { IppError } {
+    let val_off: u64 = w.write_raw_entry(mut dst, .Integer, name, 4u64)?
+    store_i32_be(mut dst, val_off, value)
+}
+
+/// Write a 1-byte `Boolean` attribute.
+@inline
+pub fn SliceIppWriter.write_boolean(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    value: bool,
+) fails { IppError } {
+    let val_off: u64 = w.write_raw_entry(mut dst, .Boolean, name, 1u64)?
+    dst[val_off] = if value { 1u8 } else { 0u8 }
+}
+
+/// Write a 4-byte signed `Enum` attribute.
+@inline
+pub fn SliceIppWriter.write_enum(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    value: i32,
+) fails { IppError } {
+    let val_off: u64 = w.write_raw_entry(mut dst, .Enum, name, 4u64)?
+    store_i32_be(mut dst, val_off, value)
+}
+
+/// Write an `OctetString` (`0x30`) attribute.
+@inline
+pub fn SliceIppWriter.write_octet_string(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    data: [u8],
+) fails { IppError } {
+    let dlen: u64 = data.len()
+    let val_off: u64 = w.write_raw_entry(mut dst, .OctetString, name, dlen)?
+    if dlen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[val_off..val_off + dlen], data)
+    }
+}
+
+/// Write an 11-byte RFC 2579 `DateTime` (`0x31`) attribute.
+@inline
+pub fn SliceIppWriter.write_datetime(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    dt: IppDateTime,
+) fails { IppError } {
+    let val_off: u64 = w.write_raw_entry(mut dst, .DateTime, name, IPP_DATETIME_LEN)?
+    let _ = dt.encode_into(mut dst, val_off)?
+}
+
+/// Write a 9-byte `Resolution` (`0x32`) attribute.
+@inline
+pub fn SliceIppWriter.write_resolution(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    res: IppResolution,
+) fails { IppError } {
+    let val_off: u64 = w.write_raw_entry(mut dst, .Resolution, name, IPP_RESOLUTION_LEN)?
+    let _ = res.encode_into(mut dst, val_off)?
+}
+
+/// Write an 8-byte `RangeOfInteger` (`0x33`) attribute.
+@inline
+pub fn SliceIppWriter.write_range_of_integer(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    range: IppRangeOfInteger,
+) fails { IppError } {
+    let val_off: u64 = w.write_raw_entry(mut dst, .RangeOfInteger, name, IPP_RANGE_LEN)?
+    let _ = range.encode_into(mut dst, val_off)?
+}
+
+/// Write a `TextWithLanguage` (`0x35`) attribute.
+@inline
+pub fn SliceIppWriter.write_text_with_language(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    language: [u8],
+    text: [u8],
+) fails { IppError } {
+    let llen: u64 = language.len()
+    let tlen: u64 = text.len()
+    if llen > IPP_MAX_LANGUAGE_LEN {
+        fail .StringTooLong { tag: 0x35u8, len: llen, max: IPP_MAX_LANGUAGE_LEN }
+    }
+    if tlen > IPP_MAX_TEXT_LEN {
+        fail .StringTooLong { tag: 0x35u8, len: tlen, max: IPP_MAX_TEXT_LEN }
+    }
+    if !is_valid_utf8(language) || !is_valid_utf8(text) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+    let val_off: u64 = w.write_raw_entry(mut dst, .TextWithLanguage, name, 4u64 + llen + tlen)?
+    store_u16_be(mut dst, val_off, llen.to_u16())
+    if llen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[val_off + 2u64..val_off + 2u64 + llen], language)
+    }
+    let toff: u64 = val_off + 2u64 + llen
+    store_u16_be(mut dst, toff, tlen.to_u16())
+    if tlen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[toff + 2u64..toff + 2u64 + tlen], text)
+    }
+}
+
+/// Write a `NameWithLanguage` (`0x36`) attribute.
+@inline
+pub fn SliceIppWriter.write_name_with_language(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    language: [u8],
+    value_name: [u8],
+) fails { IppError } {
+    let llen: u64 = language.len()
+    let nlen: u64 = value_name.len()
+    if llen > IPP_MAX_LANGUAGE_LEN {
+        fail .StringTooLong { tag: 0x36u8, len: llen, max: IPP_MAX_LANGUAGE_LEN }
+    }
+    if nlen > IPP_MAX_NAME_LEN {
+        fail .StringTooLong { tag: 0x36u8, len: nlen, max: IPP_MAX_NAME_LEN }
+    }
+    if !is_valid_utf8(language) || !is_valid_utf8(value_name) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+    let val_off: u64 = w.write_raw_entry(mut dst, .NameWithLanguage, name, 4u64 + llen + nlen)?
+    store_u16_be(mut dst, val_off, llen.to_u16())
+    if llen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[val_off + 2u64..val_off + 2u64 + llen], language)
+    }
+    let noff: u64 = val_off + 2u64 + llen
+    store_u16_be(mut dst, noff, nlen.to_u16())
+    if nlen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[noff + 2u64..noff + 2u64 + nlen], value_name)
+    }
+}
+
+/// Write any character-string attribute (`TextWithoutLanguage`, `NameWithoutLanguage`,
+/// `Keyword`, `Uri`, `UriScheme`, `Charset`, `NaturalLanguage`, `MimeMediaType`).
+@inline
+pub fn SliceIppWriter.write_string(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    tag: ValueTag,
+    name: [u8],
+    value: [u8],
+) fails { IppError } {
+    if tag == .MemberAttrName {
+        fail .InvalidWriterState
+    }
+    validate_string_payload(tag, value)?
+    let vlen: u64 = value.len()
+    let val_off: u64 = w.write_raw_entry(mut dst, tag, name, vlen)?
+    if vlen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[val_off..val_off + vlen], value)
+    }
+}
+
+/// Begin a collection value (`BegCollection`, `0x34`). Pass `name = []` when nested or multi-valued.
+@inline
+pub fn SliceIppWriter.begin_collection(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+) fails { IppError } {
+    let _ = w.write_raw_entry(mut dst, .BegCollection, name, 0u64)?
+}
+
+/// Write a `MemberAttrName` (`0x4A`) inside an open collection.
+@inline
+pub fn SliceIppWriter.write_member_name(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    member_name: [u8],
+) fails { IppError } {
+    validate_string_payload(.MemberAttrName, member_name)?
+    let mlen: u64 = member_name.len()
+    let val_off: u64 = w.write_raw_entry(mut dst, .MemberAttrName, [], mlen)?
+    let _ = std.slice.copy_bytes(mut dst[val_off..val_off + mlen], member_name)
+}
+
+/// Close the current collection (`EndCollection`, `0x37`).
+@inline
+pub fn SliceIppWriter.end_collection(mut w: SliceIppWriter, mut dst: [u8]) fails { IppError } {
+    let _ = w.write_raw_entry(mut dst, .EndCollection, [], 0u64)?
+}
+
+/// Dispatch any `IppValueView` into `dst` (supports exact round-trip re-encoding).
+@inline
+pub fn SliceIppWriter.write_value(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    name: [u8],
+    value: IppValueView,
+) fails { IppError } {
+    match value {
+        .OutOfBand { tag } => w.write_out_of_band(mut dst, tag, name)?,
+        .Integer { value: v } => w.write_integer(mut dst, name, v)?,
+        .Boolean { value: b } => w.write_boolean(mut dst, name, b)?,
+        .Enum { value: e } => w.write_enum(mut dst, name, e)?,
+        .OctetString { data } => w.write_octet_string(mut dst, name, data)?,
+        .DateTime { value: dt } => w.write_datetime(mut dst, name, dt)?,
+        .Resolution { value: res } => w.write_resolution(mut dst, name, res)?,
+        .RangeOfInteger { value: rng } => w.write_range_of_integer(mut dst, name, rng)?,
+        .BegCollection => w.begin_collection(mut dst, name)?,
+        .EndCollection => w.end_collection(mut dst)?,
+        .TextWithLanguage { language, text } => w.write_text_with_language(mut dst, name, language, text)?,
+        .NameWithLanguage { language, name: nm } => w.write_name_with_language(mut dst, name, language, nm)?,
+        .TextWithoutLanguage { text } => w.write_string(mut dst, .TextWithoutLanguage, name, text)?,
+        .NameWithoutLanguage { name: nm } => w.write_string(mut dst, .NameWithoutLanguage, name, nm)?,
+        .Keyword { value: s } => w.write_string(mut dst, .Keyword, name, s)?,
+        .Uri { value: s } => w.write_string(mut dst, .Uri, name, s)?,
+        .UriScheme { value: s } => w.write_string(mut dst, .UriScheme, name, s)?,
+        .Charset { value: s } => w.write_string(mut dst, .Charset, name, s)?,
+        .NaturalLanguage { value: s } => w.write_string(mut dst, .NaturalLanguage, name, s)?,
+        .MimeMediaType { value: s } => w.write_string(mut dst, .MimeMediaType, name, s)?,
+        .MemberAttrName { name: nm } => w.write_member_name(mut dst, nm)?,
+    }
+}
+
+/// Emit `EndOfAttributes` (`0x03`) and trailing document `payload`, returning total bytes written.
+@inline
+pub fn SliceIppWriter.finish_with_payload(
+    mut w: SliceIppWriter,
+    mut dst: [u8],
+    payload: [u8],
+) -> u64 fails { IppError } {
+    w.state.check_finish()?
+    let plen: u64 = payload.len()
+    let need: u64 = 1u64 + plen
+    if dst.len() < w.pos || dst.len() - w.pos < need {
+        fail .BufferTooSmall { needed: w.pos + need, capacity: dst.len() }
+    }
+    dst[w.pos] = 0x03u8
+    let pay_off: u64 = w.pos + 1u64
+    if plen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[pay_off..pay_off + plen], payload)
+    }
+    w.pos = pay_off + plen
+    w.pos
+}
+
+/// Emit `EndOfAttributes` (`0x03`) with an empty payload, returning total bytes written.
+@inline
+pub fn SliceIppWriter.finish(mut w: SliceIppWriter, mut dst: [u8]) -> u64 fails { IppError } {
+    w.finish_with_payload(mut dst, [])?
+}
+
+/// Zero-allocation canonical round-trip re-encoder from a validated `IppMessageView` into `dst`.
+@inline
+pub fn reencode_message_into_slice(view: IppMessageView, mut dst: [u8]) -> u64 fails { IppError } {
+    let w: SliceIppWriter = SliceIppWriter.begin(mut dst, view.header())?
+    let git: IppGroupIter = view.groups()
+    loop {
+        let .Some(grp) = git.next() else { break }
+        w.begin_group(mut dst, grp.tag)?
+        let ait: IppAttrIter = grp.attrs()
+        loop {
+            let .Some(entry) = ait.next()? else { break }
+            w.write_value(mut dst, entry.raw_name, entry.value)?
+        }
+    }
+    w.finish_with_payload(mut dst, view.payload())?
+}
+
+// ---------------------------------------------------------------------------
+// Growable IppWriter (backed by std.bytes.Bytes)
+// ---------------------------------------------------------------------------
+
+/// Growable IPP wire message builder backed by `std.bytes.Bytes`.
+pub struct IppWriter {
+    priv buf: std.bytes.Bytes
+    priv state: WriterState
+}
+
+/// Create a new `IppWriter` initialized with the 8-byte `header`.
+pub fn IppWriter.new(header: IppHeader) -> IppWriter {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_byte(header.version_major)
+    buf.push_byte(header.version_minor)
+    buf.push_u16_be(header.operation_or_status)
+    buf.push_u32_be(header.request_id)
+    IppWriter {
+        buf,
+        state: WriterState.new(),
+    }
+}
+
+/// Create a new IPP request writer.
+pub fn IppWriter.new_request(version: IppVersion, operation: Operation, request_id: u32) -> IppWriter {
+    IppWriter.new(IppHeader.new_request(version, operation, request_id))
+}
+
+/// Create a new IPP response writer.
+pub fn IppWriter.new_response(version: IppVersion, status: StatusCode, request_id: u32) -> IppWriter {
+    IppWriter.new(IppHeader.new_response(version, status, request_id))
+}
+
+/// Current buffered byte length.
+pub fn IppWriter.len(w: IppWriter) -> u64 {
+    w.buf.len()
+}
+
+/// Emit a group delimiter tag (`0x01..=0x0A`, excluding `EndOfAttributes`).
+pub fn IppWriter.begin_group(mut w: IppWriter, tag: DelimiterTag) fails { IppError } {
+    w.state.check_begin_group(tag)?
+    w.buf.push_byte(tag.to_raw())
+}
+
+/// Convenience helper: emit `OperationAttributes` + `attributes-charset` + `attributes-natural-language`
+/// (and optional `printer-uri` when non-empty) in RFC 8011 Section 4.1.4/4.1.5 order.
+pub fn IppWriter.begin_operation_group(
+    mut w: IppWriter,
+    charset: [u8],
+    natural_language: [u8],
+    printer_uri: [u8],
+) fails { IppError } {
+    w.begin_group(.OperationAttributes)?
+    w.write_charset("attributes-charset", charset)?
+    w.write_natural_language("attributes-natural-language", natural_language)?
+    if printer_uri.len() > 0u64 {
+        w.write_uri("printer-uri", printer_uri)?
+    }
+}
+
+priv fn IppWriter.write_entry_head(
+    mut w: IppWriter,
+    tag: ValueTag,
+    name: [u8],
+    val_len: u64,
+) fails { IppError } {
+    if val_len > 65535u64 {
+        fail .InvalidWriterState
+    }
+    w.state.check_value_entry(tag, name)?
+    w.buf.push_byte(tag.to_raw())
+    w.buf.push_u16_be(name.len().to_u16())
+    if name.len() > 0u64 {
+        w.buf.push_bytes(name)
+    }
+    w.buf.push_u16_be(val_len.to_u16())
+}
+
+pub fn IppWriter.write_out_of_band(mut w: IppWriter, tag: ValueTag, name: [u8]) fails { IppError } {
+    if !tag.is_out_of_band() {
+        fail .InvalidWriterState
+    }
+    w.write_entry_head(tag, name, 0u64)?
+}
+
+pub fn IppWriter.write_integer(mut w: IppWriter, name: [u8], value: i32) fails { IppError } {
+    w.write_entry_head(.Integer, name, 4u64)?
+    w.buf.push_u32_be(i32_to_u32_bits(value))
+}
+
+pub fn IppWriter.write_boolean(mut w: IppWriter, name: [u8], value: bool) fails { IppError } {
+    w.write_entry_head(.Boolean, name, 1u64)?
+    w.buf.push_byte(if value { 1u8 } else { 0u8 })
+}
+
+pub fn IppWriter.write_enum(mut w: IppWriter, name: [u8], value: i32) fails { IppError } {
+    w.write_entry_head(.Enum, name, 4u64)?
+    w.buf.push_u32_be(i32_to_u32_bits(value))
+}
+
+pub fn IppWriter.write_octet_string(mut w: IppWriter, name: [u8], data: [u8]) fails { IppError } {
+    w.write_entry_head(.OctetString, name, data.len())?
+    if data.len() > 0u64 {
+        w.buf.push_bytes(data)
+    }
+}
+
+pub fn IppWriter.write_datetime(mut w: IppWriter, name: [u8], dt: IppDateTime) fails { IppError } {
+    w.write_entry_head(.DateTime, name, IPP_DATETIME_LEN)?
+    w.buf.push_u16_be(dt.year)
+    w.buf.push_byte(dt.month)
+    w.buf.push_byte(dt.day)
+    w.buf.push_byte(dt.hour)
+    w.buf.push_byte(dt.minutes)
+    w.buf.push_byte(dt.seconds)
+    w.buf.push_byte(dt.deci_seconds)
+    w.buf.push_byte(dt.tz_dir)
+    w.buf.push_byte(dt.tz_hours)
+    w.buf.push_byte(dt.tz_minutes)
+}
+
+pub fn IppWriter.write_resolution(mut w: IppWriter, name: [u8], res: IppResolution) fails { IppError } {
+    w.write_entry_head(.Resolution, name, IPP_RESOLUTION_LEN)?
+    w.buf.push_u32_be(i32_to_u32_bits(res.cross_feed))
+    w.buf.push_u32_be(i32_to_u32_bits(res.feed))
+    w.buf.push_byte(res.units.to_raw())
+}
+
+pub fn IppWriter.write_range_of_integer(mut w: IppWriter, name: [u8], range: IppRangeOfInteger) fails { IppError } {
+    w.write_entry_head(.RangeOfInteger, name, IPP_RANGE_LEN)?
+    w.buf.push_u32_be(i32_to_u32_bits(range.lower))
+    w.buf.push_u32_be(i32_to_u32_bits(range.upper))
+}
+
+pub fn IppWriter.write_text_with_language(
+    mut w: IppWriter,
+    name: [u8],
+    language: [u8],
+    text: [u8],
+) fails { IppError } {
+    let llen: u64 = language.len()
+    let tlen: u64 = text.len()
+    if llen > IPP_MAX_LANGUAGE_LEN {
+        fail .StringTooLong { tag: 0x35u8, len: llen, max: IPP_MAX_LANGUAGE_LEN }
+    }
+    if tlen > IPP_MAX_TEXT_LEN {
+        fail .StringTooLong { tag: 0x35u8, len: tlen, max: IPP_MAX_TEXT_LEN }
+    }
+    if !is_valid_utf8(language) || !is_valid_utf8(text) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+    w.write_entry_head(.TextWithLanguage, name, 4u64 + llen + tlen)?
+    w.buf.push_u16_be(llen.to_u16())
+    if llen > 0u64 {
+        w.buf.push_bytes(language)
+    }
+    w.buf.push_u16_be(tlen.to_u16())
+    if tlen > 0u64 {
+        w.buf.push_bytes(text)
+    }
+}
+
+pub fn IppWriter.write_name_with_language(
+    mut w: IppWriter,
+    name: [u8],
+    language: [u8],
+    value_name: [u8],
+) fails { IppError } {
+    let llen: u64 = language.len()
+    let nlen: u64 = value_name.len()
+    if llen > IPP_MAX_LANGUAGE_LEN {
+        fail .StringTooLong { tag: 0x36u8, len: llen, max: IPP_MAX_LANGUAGE_LEN }
+    }
+    if nlen > IPP_MAX_NAME_LEN {
+        fail .StringTooLong { tag: 0x36u8, len: nlen, max: IPP_MAX_NAME_LEN }
+    }
+    if !is_valid_utf8(language) || !is_valid_utf8(value_name) {
+        fail .InvalidUtf8 { offset: 0u64 }
+    }
+    w.write_entry_head(.NameWithLanguage, name, 4u64 + llen + nlen)?
+    w.buf.push_u16_be(llen.to_u16())
+    if llen > 0u64 {
+        w.buf.push_bytes(language)
+    }
+    w.buf.push_u16_be(nlen.to_u16())
+    if nlen > 0u64 {
+        w.buf.push_bytes(value_name)
+    }
+}
+
+pub fn IppWriter.write_string(mut w: IppWriter, tag: ValueTag, name: [u8], value: [u8]) fails { IppError } {
+    if tag == .MemberAttrName {
+        fail .InvalidWriterState
+    }
+    validate_string_payload(tag, value)?
+    w.write_entry_head(tag, name, value.len())?
+    if value.len() > 0u64 {
+        w.buf.push_bytes(value)
+    }
+}
+
+pub fn IppWriter.write_text(mut w: IppWriter, name: [u8], value: [u8]) fails { IppError } {
+    w.write_string(.TextWithoutLanguage, name, value)?
+}
+
+pub fn IppWriter.write_name(mut w: IppWriter, name: [u8], value: [u8]) fails { IppError } {
+    w.write_string(.NameWithoutLanguage, name, value)?
+}
+
+pub fn IppWriter.write_keyword(mut w: IppWriter, name: [u8], value: [u8]) fails { IppError } {
+    w.write_string(.Keyword, name, value)?
+}
+
+pub fn IppWriter.write_uri(mut w: IppWriter, name: [u8], value: [u8]) fails { IppError } {
+    w.write_string(.Uri, name, value)?
+}
+
+pub fn IppWriter.write_uri_scheme(mut w: IppWriter, name: [u8], value: [u8]) fails { IppError } {
+    w.write_string(.UriScheme, name, value)?
+}
+
+pub fn IppWriter.write_charset(mut w: IppWriter, name: [u8], value: [u8]) fails { IppError } {
+    w.write_string(.Charset, name, value)?
+}
+
+pub fn IppWriter.write_natural_language(mut w: IppWriter, name: [u8], value: [u8]) fails { IppError } {
+    w.write_string(.NaturalLanguage, name, value)?
+}
+
+pub fn IppWriter.write_mime_media_type(mut w: IppWriter, name: [u8], value: [u8]) fails { IppError } {
+    w.write_string(.MimeMediaType, name, value)?
+}
+
+pub fn IppWriter.begin_collection(mut w: IppWriter, name: [u8]) fails { IppError } {
+    w.write_entry_head(.BegCollection, name, 0u64)?
+}
+
+pub fn IppWriter.write_member_name(mut w: IppWriter, member_name: [u8]) fails { IppError } {
+    validate_string_payload(.MemberAttrName, member_name)?
+    w.write_entry_head(.MemberAttrName, [], member_name.len())?
+    w.buf.push_bytes(member_name)
+}
+
+pub fn IppWriter.end_collection(mut w: IppWriter) fails { IppError } {
+    w.write_entry_head(.EndCollection, [], 0u64)?
+}
+
+/// Emit `EndOfAttributes` (`0x03`) and trailing document `payload`, returning the finished message bytes.
+pub fn IppWriter.finish_with_payload(mut w: IppWriter, payload: [u8]) -> Vec<u8> fails { IppError } {
+    w.state.check_finish()?
+    w.buf.push_byte(0x03u8)
+    if payload.len() > 0u64 {
+        w.buf.push_bytes(payload)
+    }
+    let src: [u8] = w.buf.view_of()
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Emit `EndOfAttributes` (`0x03`) with an empty payload, returning the finished message bytes.
+pub fn IppWriter.finish(mut w: IppWriter) -> Vec<u8> fails { IppError } {
+    w.finish_with_payload([])?
+}

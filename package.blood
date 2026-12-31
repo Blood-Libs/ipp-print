@@ -1,0 +1,17 @@
+/// Pure Blood zero-allocation binary wire codec for the Internet Printing Protocol
+/// (IPP 1.0/1.1/2.0/2.1/2.2, RFC 8010 & RFC 8011): full 8-byte header (`Operation` +
+/// CUPS extensions, `StatusCode`), all delimiter tags (`0x01..=0x0A`), all value tags
+/// (`0x10..=0x4A` including out-of-band, `Integer`, `Boolean`, `Enum`, `OctetString`,
+/// RFC 2579 `DateTime`, `Resolution`, `RangeOfInteger`, `TextWithLanguage`,
+/// `NameWithLanguage`, `BegCollection`/`MemberAttrName`/`EndCollection` with bounded
+/// nesting depth, and multi-valued attributes), zero-allocation streaming views
+/// (`IppMessageView`, `IppGroupIter`, `IppAttrIter`), trailing document payload slice,
+/// and streaming writers (`SliceIppWriter` zero-alloc + growable `IppWriter`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ipp_print"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

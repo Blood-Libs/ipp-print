@@ -1,0 +1,167 @@
+/// Zero-allocation error taxonomy (`IppError`) and checked binary / UTF-8 helpers
+/// for the RFC 8010 / RFC 8011 Internet Printing Protocol (IPP) wire codec.
+///
+/// All error variants are `@derive(Copy, Eq, Show)` so zero-allocation readers and
+/// `SliceIppWriter` callers remain heap-free on both success and failure paths.
+namespace ipp_print
+
+/// All recoverable parsing, validation, and encoding errors for IPP wire messages.
+@derive(Copy, Eq, Show)
+pub enum IppError {
+    /// Input buffer ended before the required number of bytes were available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Message ended before an `EndOfAttributes` (`0x03`) delimiter tag was encountered.
+    MissingEndOfAttributes
+    /// Unrecognized delimiter or value tag byte at `offset`.
+    InvalidTag { pub tag: u8, pub offset: u64 }
+    /// Value tag appeared before any begin-attribute-group delimiter (`0x01..=0x0A`).
+    AttributeBeforeGroup { pub tag: u8, pub offset: u64 }
+    /// Attribute value byte length did not match the RFC 8010 fixed requirement for `tag`.
+    InvalidValueLength { pub tag: u8, pub expected: u64, pub actual: u64 }
+    /// Boolean value byte was neither `0x00` (`false`) nor `0x01` (`true`).
+    InvalidBooleanValue { pub raw: u8 }
+    /// Resolution units byte was neither `3` (`dpi`) nor `4` (`dpcm`).
+    InvalidResolutionUnits { pub units: u8 }
+    /// RFC 2579 `DateTime` contained invalid calendar or timezone offset fields.
+    InvalidDateTime
+    /// `TextWithLanguage` or `NameWithLanguage` inner length prefixes were malformed.
+    InvalidLanguageString { pub offset: u64 }
+    /// Attribute name or character-string value exceeded its RFC 8010 maximum byte length.
+    StringTooLong { pub tag: u8, pub len: u64, pub max: u64 }
+    /// Attribute name or character-string value contained invalid UTF-8 bytes.
+    InvalidUtf8 { pub offset: u64 }
+    /// Malformed `BegCollection` / `MemberAttrName` / `EndCollection` framing or pairing.
+    InvalidCollection { pub offset: u64 }
+    /// Nested collection depth exceeded `MAX_COLLECTION_DEPTH` (`32`).
+    CollectionDepthExceeded { pub depth: u16, pub max_depth: u16 }
+    /// Additional value (`name-length == 0`) appeared with no preceding named attribute in the group.
+    OrphanAdditionalValue { pub offset: u64 }
+    /// Destination slice provided to `SliceIppWriter` lacked capacity for the write.
+    BufferTooSmall { pub needed: u64, pub capacity: u64 }
+    /// Writer operation violated IPP framing state (e.g. writing after `finish`, unclosed collection,
+    /// attribute before `begin_group`, or field exceeding `u16::MAX` / RFC string limits).
+    InvalidWriterState
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Binary, Signed-Bit & UTF-8 Helpers
+// ---------------------------------------------------------------------------
+
+/// Reinterpret a `u32` bit pattern as a two's-complement `i32` without overflow trap.
+@inline(always)
+@overflow(wrap)
+pub fn u32_bits_to_i32(v: u32) -> i32 {
+    v.to_i32()
+}
+
+/// Reinterpret an `i32` two's-complement bit pattern as `u32` without overflow trap.
+@inline(always)
+@overflow(wrap)
+pub fn i32_to_u32_bits(v: i32) -> u32 {
+    v.to_u32()
+}
+
+/// Load a big-endian signed 32-bit integer from `data` at `off` (caller ensures `off + 4 <= data.len()`).
+@inline(always)
+@overflow(wrap)
+pub fn load_i32_be(data: [u8], off: u64) -> i32 {
+    std.bytes.load_u32_be(data, off).to_i32()
+}
+
+/// Store a big-endian `u16` into `dst` at `off` (caller ensures `off + 2 <= dst.len()`).
+@inline(always)
+pub fn store_u16_be(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = ((v >> 8u16) & 0xFFu16).to_u8()
+    dst[off + 1u64] = (v & 0xFFu16).to_u8()
+}
+
+/// Store a big-endian `u32` into `dst` at `off` (caller ensures `off + 4 <= dst.len()`).
+@inline(always)
+pub fn store_u32_be(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+/// Store a big-endian two's-complement `i32` into `dst` at `off`.
+@inline(always)
+@overflow(wrap)
+pub fn store_i32_be(mut dst: [u8], off: u64, v: i32) {
+    store_u32_be(mut dst, off, v.to_u32())
+}
+
+/// Zero-allocation byte-for-byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation RFC 3629 strict UTF-8 validator (rejects overlongs, surrogates, and > U+10FFFF).
+@inline
+pub fn is_valid_utf8(data: [u8]) -> bool {
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = data[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                return false
+            }
+            let b1: u8 = data[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n {
+                return false
+            }
+            let b1: u8 = data[i + 1u64]
+            let b2: u8 = data[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                return false
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                return false
+            }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= n {
+                return false
+            }
+            let b1: u8 = data[i + 1u64]
+            let b2: u8 = data[i + 2u64]
+            let b3: u8 = data[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 {
+                return false
+            }
+            if b0 == 0xF4u8 && b1 > 0x8Fu8 {
+                return false
+            }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
