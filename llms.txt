@@ -1,0 +1,25 @@
+# ipp-print (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc RFC 8010/8011 Internet Printing Protocol (IPP 1.0-2.2 & CUPS) wire codec: all value tags, nested collections, O(1) depth guard & SliceIppWriter
+
+- Version: v0.1.0
+- Package name: ipp_print
+- Install: `blood pkg add github:Blood-Libs/ipp-print@v0.1.0 --name ipp_print`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/ipp-print
+- Docs: https://blood-libs.github.io/ipp-print/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.277 ms vs Rust 0.886 ms (3.19x Rust/Blood)
+- WASM32: Blood 0.371 ms vs Rust 1.252 ms
+- Native ELF: Blood 153.6 KiB vs Rust 330.8 KiB (-54%)
+- Peak RSS: Blood 1860 KiB vs Rust 2116 KiB (-12%)
+
+## Modules (4 source files, 4565 LOC, 10 pub fn)
+- `error.blood` (167 LOC, 8 pub fn, 1 pub types)
+- `model.blood` (1317 LOC, 0 pub fn, 92 pub types)
+- `parser.blood` (863 LOC, 1 pub fn, 6 pub types)
+- `writer.blood` (811 LOC, 1 pub fn, 2 pub types)
